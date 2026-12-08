@@ -45,7 +45,7 @@ Antigravity / Codex / Claude Desktop / Cursor
 ### 安装与初始化
 
 ```bash
-git clone https://github.com/Esmeralda-11/gemini-desktop-dispatch.git
+git clone https://github.com/WahkoJu/gemini-desktop-dispatch.git
 cd gemini-desktop-dispatch
 
 ./install.sh --check   # 仅检查环境与工具链，不写入
@@ -180,13 +180,13 @@ tool_timeout_sec = 1800
 
 如果你在多槽位高频派单的同时，想随时查看当前账号的 Gemini 网页额度（当前用量与每周限额），可按需配合独立的 macOS 菜单栏小工具：
 
-- **[gemini-usage-menubar](https://github.com/Esmeralda-11/gemini-usage-menubar)**：原生 SwiftUI 菜单栏毛玻璃浮层，通过只读 Chrome 扩展与本地原生消息桥按需读取官方用量页；支持自定义自动刷新间隔、60 秒手动冷却与多账号切换，不在后台高频轮询。该工具独立维护与安装，完全可选，不影响 `gdd` 本身零外部运行时依赖的特性。
+- **[gemini-usage-menubar](https://github.com/Esmeralda-11/gemini-usage-menubar)**（协作者独立维护的可选开源小工具）：原生 SwiftUI 菜单栏毛玻璃浮层，通过只读 Chrome 扩展与本地原生消息桥按需读取官方用量页；支持自定义自动刷新间隔、60 秒手动冷却与多账号切换，不在后台高频轮询。该工具独立维护与安装，完全可选，不影响 `gdd` 本身零外部运行时依赖的特性。
 
 ---
 
 ## 致谢
 
-`gdd` 的原生 Swift 6 `AXUIElement` 无障碍驱动思路与 Thinking Level 路由机制，深受 **[WahkoJu](https://github.com/WahkoJu)**（MIT License）相关开源探索的启发，特此致谢。
+本项目由 **[WahkoJu](https://github.com/WahkoJu)** 与 **[Esmeralda-11](https://github.com/Esmeralda-11)** 联合探索并持续协作演进（纯原生 Swift 6 `AXUIElement` 驱动、Thinking Level 路由、SQLite WAL 共享账本与 6 槽位并发编排），同时感谢所有参与测试与建议的贡献者。
 
 ## 许可证
 

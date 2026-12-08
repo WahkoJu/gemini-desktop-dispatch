@@ -5,13 +5,13 @@
   "description": "macOS 纯原生 Swift 6 单二进制插件（./bin/gdd，零外部依赖）：提供 dispatch / continue / inspect 三项紧凑 MCP 工具、SQLite WAL 跨端共享账本与 FIFO 自动排队、原生生命周期钩子、6 槽位 File Bus 并发隔离、2 次分层自动续跑与闭集校验，帮助 Antigravity / Codex 等客户端协同调用本机 Gemini.app。",
   "logo": "assets/logo.svg",
   "author": {
-    "name": "Esmeralda-11",
-    "url": "https://github.com/Esmeralda-11"
+    "name": "WahkoJu & Esmeralda-11",
+    "url": "https://github.com/WahkoJu"
   },
-  "homepage": "https://github.com/Esmeralda-11/gemini-desktop-dispatch",
+  "homepage": "https://github.com/WahkoJu/gemini-desktop-dispatch",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Esmeralda-11/gemini-desktop-dispatch.git"
+    "url": "https://github.com/WahkoJu/gemini-desktop-dispatch.git"
   },
   "suggestedPrompts": [
     "@g 从三个不同视角对比这个页面的改版方案并说明取舍",
