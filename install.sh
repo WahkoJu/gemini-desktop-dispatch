@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="4.1.0"
+VERSION="5.2.0"
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
@@ -110,8 +110,9 @@ if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   fi
 
   mkdir -p "${SCRIPT_DIR}/bin"
+  rm -f "${SCRIPT_DIR}/bin/gdd"
   cp "${BUILD_BIN}" "${SCRIPT_DIR}/bin/gdd"
-  chmod +x "${SCRIPT_DIR}/bin/gdd"
+  chmod 0755 "${SCRIPT_DIR}/bin/gdd"
   echo "✓ 已生成原生单二进制: ${SCRIPT_DIR}/bin/gdd"
 else
   echo ""
@@ -123,12 +124,118 @@ if command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "${SCRIPT_DIR}/bin/gdd" 2>/dev/null || true
 fi
 
-# 4. Stage and deploy pure-Swift plugin bundle with backup-swap rollback
+# 4. Capture pre-upgrade resident daemon & virtual stage state BEFORE replacing CANONICAL_APP or running Step 5 self-tests
 mkdir -p "${HOME}/.gemini/config/plugins"
 RESOLVED_TARGET="${TARGET_DIR}"
 if [[ -e "${TARGET_DIR}" ]]; then
   RESOLVED_TARGET="$(cd -P "${TARGET_DIR}" && pwd)"
 fi
+
+USER_APPS_DIR="${HOME}/Applications"
+CANONICAL_APP="${USER_APPS_DIR}/gdd.app"
+CANONICAL_BIN="${CANONICAL_APP}/Contents/MacOS/gdd"
+
+PROBE_BIN="${SCRIPT_DIR}/bin/gdd"
+if [[ -x "${CANONICAL_BIN}" ]]; then
+  PROBE_BIN="${CANONICAL_BIN}"
+fi
+DAEMON_STATUS_JSON="$("${PROBE_BIN}" daemon status --json 2>/dev/null || true)"
+UNIFIED_DAEMON_RUNNING="false"
+OLD_DAEMON_PID=""
+if [[ -n "${DAEMON_STATUS_JSON}" ]]; then
+  if [[ -x "/usr/bin/plutil" ]]; then
+    UNIFIED_DAEMON_RUNNING="$(printf '%s' "${DAEMON_STATUS_JSON}" | /usr/bin/plutil -extract ok raw - 2>/dev/null || echo "false")"
+    OLD_DAEMON_PID="$(printf '%s' "${DAEMON_STATUS_JSON}" | /usr/bin/plutil -extract pid raw - 2>/dev/null || echo "")"
+  fi
+  if [[ "${UNIFIED_DAEMON_RUNNING}" != "true" && "${UNIFIED_DAEMON_RUNNING}" != "1" ]]; then
+    if printf '%s' "${DAEMON_STATUS_JSON}" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
+      UNIFIED_DAEMON_RUNNING="true"
+    fi
+  fi
+fi
+
+STAGE_MODE_ACTIVE=""
+if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
+  STAGE_STATUS_JSON="$("${PROBE_BIN}" daemon stage-status --json 2>/dev/null || true)"
+  if [[ -n "${STAGE_STATUS_JSON}" ]] && [[ -x "/usr/bin/plutil" ]]; then
+    STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
+  fi
+fi
+
+# Package ONE canonical signed LSUIElement app bundle at ~/Applications/gdd.app
+# so LaunchAgent, MCP, and CLI all share a single binary (zero duplicate copies) and
+# macOS TCC Accessibility trust stays permanently bound to `com.gdd.cli` across rebuilds.
+mkdir -p "${USER_APPS_DIR}"
+APP_STAGE="${USER_APPS_DIR}/.gdd.app.stage.$$"
+APP_PREV="${USER_APPS_DIR}/.gdd.app.prev.$$"
+rm -rf "${APP_STAGE}" "${APP_PREV}"
+cleanup_canonical_app() {
+  rm -rf "${APP_STAGE}"
+  if [[ ( -e "${APP_PREV}" || -L "${APP_PREV}" ) && ! -e "${CANONICAL_APP}" && ! -L "${CANONICAL_APP}" ]]; then
+    mv "${APP_PREV}" "${CANONICAL_APP}" 2>/dev/null || true
+  fi
+}
+trap cleanup_canonical_app EXIT
+
+mkdir -p "${APP_STAGE}/Contents/MacOS"
+cp "${SCRIPT_DIR}/bin/gdd" "${APP_STAGE}/Contents/MacOS/gdd"
+chmod 0755 "${APP_STAGE}/Contents/MacOS/gdd"
+cat > "${APP_STAGE}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>gdd</string>
+  <key>CFBundleExecutable</key>
+  <string>gdd</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.gdd.cli</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>gdd</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+EOF
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "${APP_STAGE}" 2>/dev/null || true
+fi
+SIGN_ID="${GDD_CODESIGN_IDENTITY:-}"
+if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
+  CODESIGN_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  SIGN_ID="$(printf '%s\n' "${CODESIGN_IDENTITIES}" | { grep -i "Apple Development:.*$(whoami)" || true; } | head -n 1 | awk '{print $2}')"
+  if [[ -z "${SIGN_ID}" ]]; then
+    SIGN_ID="$(printf '%s\n' "${CODESIGN_IDENTITIES}" | { grep -i "Apple Development:" || true; } | head -n 1 | awk '{print $2}')"
+  fi
+fi
+if [[ -n "${SIGN_ID}" ]] && command -v codesign >/dev/null 2>&1; then
+  if codesign --force --sign "${SIGN_ID}" "${APP_STAGE}" >/dev/null 2>&1; then
+    echo "✓ 已使用本机开发者证书稳定签名 gdd.app (identifier=com.gdd.cli)，后续重编免重授权限"
+  else
+    codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
+  fi
+elif command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
+fi
+if [[ -e "${CANONICAL_APP}" || -L "${CANONICAL_APP}" ]]; then
+  mv "${CANONICAL_APP}" "${APP_PREV}"
+fi
+mv "${APP_STAGE}" "${CANONICAL_APP}"
+rm -rf "${APP_PREV}"
+trap - EXIT
 
 if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   STAGE_DIR="$(mktemp -d "${HOME}/.gemini/config/plugins/.gemini-desktop-dispatch.stage.XXXXXX")"
@@ -142,7 +249,7 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   trap cleanup_deploy EXIT
 
   mkdir -p "${STAGE_DIR}/bin"
-  cp "${SCRIPT_DIR}/bin/gdd" "${STAGE_DIR}/bin/gdd"
+  ln -s "${CANONICAL_BIN}" "${STAGE_DIR}/bin/gdd"
   cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
@@ -170,12 +277,17 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   fi
   BACKUP_DIR=""
   trap - EXIT
+else
+  mkdir -p "${TARGET_DIR}/bin"
+  rm -f "${TARGET_DIR}/bin/gdd"
+  ln -s "${CANONICAL_BIN}" "${TARGET_DIR}/bin/gdd"
 fi
 
-chmod +x "${TARGET_DIR}/bin/gdd"
+chmod 0755 "${CANONICAL_BIN}"
 
 echo "✓ 插件已安装至: ${TARGET_DIR}"
-echo "  - 纯原生单二进制: ${TARGET_DIR}/bin/gdd"
+echo "  - 唯一原生应用包: ${CANONICAL_APP}"
+echo "  - 命令入口软链:   ${TARGET_DIR}/bin/gdd -> ${CANONICAL_BIN}"
 echo "  - 生命周期钩子:   ${TARGET_DIR}/hooks.json"
 echo "  - 沙盒技能与指南: ${TARGET_DIR}/assets/gemini-app-skills/"
 
@@ -228,6 +340,102 @@ else
     echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
     exit 1
   fi
+fi
+
+# 6. Coordinate resident unified `gdd daemon` (`gdd.sock`) and legacy virtual stage daemon (`stage.sock`) transitions (zero Python dependency)
+CURRENT_UID="$(id -u)"
+
+LOADED_DAEMON_LABEL=""
+UNIFIED_DAEMON_LABELS=" "
+for plist_candidate in "${HOME}/Library/LaunchAgents/"*gdd*daemon*.plist; do
+  [[ -f "${plist_candidate}" && "${plist_candidate}" != *stage* ]] || continue
+  CANDIDATE_LABEL="$(/usr/bin/plutil -extract Label raw "${plist_candidate}" 2>/dev/null || true)"
+  if [[ -n "${CANDIDATE_LABEL}" ]]; then
+    UNIFIED_DAEMON_LABELS="${UNIFIED_DAEMON_LABELS}${CANDIDATE_LABEL} "
+    if [[ -z "${LOADED_DAEMON_LABEL}" ]] && launchctl print "gui/${CURRENT_UID}/${CANDIDATE_LABEL}" >/dev/null 2>&1; then
+      LOADED_DAEMON_LABEL="${CANDIDATE_LABEL}"
+    fi
+  fi
+done
+
+# Unconditionally bootout and retire ALL legacy `*gdd-virtual-stage*.plist` / `*gdd*stage*.plist` LaunchAgents
+# into `~/.gemini/gdd/retired-launchagents/` so macOS reboot never resurrects legacy stage daemons.
+HAD_LEGACY_STAGE_AGENT="false"
+RETIRED_LAUNCHAGENTS_DIR="${HOME}/.gemini/gdd/retired-launchagents"
+for plist_candidate in \
+  "${HOME}/Library/LaunchAgents/"*gdd-virtual-stage*.plist \
+  "${HOME}/Library/LaunchAgents/"*gdd*stage*.plist; do
+  [[ -f "${plist_candidate}" ]] || continue
+  CANDIDATE_LABEL="$(/usr/bin/plutil -extract Label raw "${plist_candidate}" 2>/dev/null || true)"
+  if [[ -n "${CANDIDATE_LABEL}" ]] && [[ "${CANDIDATE_LABEL}" == "${LOADED_DAEMON_LABEL}" || "${UNIFIED_DAEMON_LABELS}" == *" ${CANDIDATE_LABEL} "* ]]; then
+    continue
+  fi
+  HAD_LEGACY_STAGE_AGENT="true"
+  if [[ -n "${CANDIDATE_LABEL}" ]]; then
+    launchctl bootout "gui/${CURRENT_UID}" "${plist_candidate}" >/dev/null 2>&1 \
+      || launchctl bootout "gui/${CURRENT_UID}/${CANDIDATE_LABEL}" >/dev/null 2>&1 \
+      || true
+  else
+    launchctl bootout "gui/${CURRENT_UID}" "${plist_candidate}" >/dev/null 2>&1 || true
+  fi
+  mkdir -p "${RETIRED_LAUNCHAGENTS_DIR}"
+  chmod 0700 "${HOME}/.gemini/gdd" "${RETIRED_LAUNCHAGENTS_DIR}" 2>/dev/null || true
+  mv -f "${plist_candidate}" "${RETIRED_LAUNCHAGENTS_DIR}/$(basename "${plist_candidate}")"
+  echo "✓ 已平滑下线并归档旧版虚拟舞台 LaunchAgent (${CANDIDATE_LABEL:-$(basename "${plist_candidate}")}) -> ${RETIRED_LAUNCHAGENTS_DIR}/"
+done
+
+DEFERRED_IN_FLIGHT_UPGRADE="false"
+if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
+  echo ""
+  SUMMARY_JSON="$("${TARGET_DIR}/bin/gdd" inspect summary --json 2>/dev/null || true)"
+  COUNT_RUNNING="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.running raw - 2>/dev/null || echo "unknown")"
+  COUNT_APPROVAL="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.needs_approval raw - 2>/dev/null || echo "unknown")"
+  COUNT_QUEUED="$(printf '%s' "${SUMMARY_JSON}" | /usr/bin/plutil -extract counts.queued raw - 2>/dev/null || echo "unknown")"
+
+  if [[ -n "${LOADED_DAEMON_LABEL}" ]]; then
+    ROLLED_OVER="false"
+    NEW_PID=""
+    for attempt in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
+      if [[ "${attempt}" -gt 0 ]]; then
+        sleep 0.5
+      fi
+      NEW_DAEMON_JSON="$("${TARGET_DIR}/bin/gdd" daemon status --json 2>/dev/null || true)"
+      NEW_PID="$(printf '%s' "${NEW_DAEMON_JSON}" | /usr/bin/plutil -extract pid raw - 2>/dev/null || echo "")"
+      if [[ -n "${NEW_PID}" && -n "${OLD_DAEMON_PID}" && "${NEW_PID}" != "${OLD_DAEMON_PID}" ]]; then
+        ROLLED_OVER="true"
+        break
+      fi
+    done
+    if [[ "${ROLLED_OVER}" == "true" ]]; then
+      echo "✓ 常驻单引擎 gdd daemon 已通过 drainingForUpgrade 自动排空并由 LaunchAgent (${LOADED_DAEMON_LABEL}) 拉起新版进程 (PID=${NEW_PID})。"
+    elif [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
+      "${TARGET_DIR}/bin/gdd" daemon stop >/dev/null 2>&1 || true
+      launchctl kickstart -k "gui/${CURRENT_UID}/${LOADED_DAEMON_LABEL}" >/dev/null 2>&1 \
+        || launchctl kickstart "gui/${CURRENT_UID}/${LOADED_DAEMON_LABEL}" >/dev/null 2>&1 \
+        || true
+      echo "✓ 检测到系统空闲，已通过 LaunchAgent (${LOADED_DAEMON_LABEL}) 平滑重启单引擎 gdd daemon。"
+    else
+      DEFERRED_IN_FLIGHT_UPGRADE="true"
+      echo "ℹ️  单引擎 gdd daemon 正在运行在途任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，将由内置 5 秒升级监视器在排空原子操作后无感交接。"
+    fi
+  else
+    CUR_DAEMON_JSON="$("${TARGET_DIR}/bin/gdd" daemon status --json 2>/dev/null || true)"
+    CUR_PID="$(printf '%s' "${CUR_DAEMON_JSON}" | /usr/bin/plutil -extract pid raw - 2>/dev/null || echo "")"
+    if [[ -n "${CUR_PID}" && -n "${OLD_DAEMON_PID}" && "${CUR_PID}" != "${OLD_DAEMON_PID}" ]]; then
+      echo "✓ 旧版按需守护进程已自动排空退场，新版单引擎 gdd.app (PID=${CUR_PID}) 已就绪。"
+    elif [[ "${COUNT_RUNNING}" == "0" && "${COUNT_APPROVAL}" == "0" && "${COUNT_QUEUED}" == "0" ]]; then
+      "${TARGET_DIR}/bin/gdd" daemon stop >/dev/null 2>&1 || true
+      echo "✓ 检测到系统空闲，已优雅停机旧版按需守护进程；下次请求将自动按需拉起新版 gdd.app。"
+    else
+      DEFERRED_IN_FLIGHT_UPGRADE="true"
+      echo "ℹ️  按需单引擎 gdd daemon 正在处理在途任务 (running=${COUNT_RUNNING}, needs_approval=${COUNT_APPROVAL}, queued=${COUNT_QUEUED})，内置 5 秒升级监视器将在原子操作排空后自动退场并由客户端无感重连拉起新版。"
+    fi
+  fi
+fi
+
+if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}" == "true" ) && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
+  "${TARGET_DIR}/bin/gdd" daemon stage-on >/dev/null 2>&1 || true
+  echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
 fi
 
 echo ""
