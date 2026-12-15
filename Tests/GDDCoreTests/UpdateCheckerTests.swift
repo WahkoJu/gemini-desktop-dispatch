@@ -393,7 +393,7 @@ struct UpdateCheckerTests {
         let sshColonGit = "git@github.com:WahkoJu/gemini-desktop-dispatch.git"
         let sshSchemeGit = "ssh://git@github.com/WahkoJu/gemini-desktop-dispatch.git"
         #expect(UpdateChecker.isOfficialRemoteOriginURL(sshColonGit) == true)
-        #expect(UpdateChecker.isOfficialRemoteOriginURL("git@github.com:esmeralda-11/gemini-desktop-dispatch") == true)
+        #expect(UpdateChecker.isOfficialRemoteOriginURL("git@github.com:wahkoju/gemini-desktop-dispatch") == true)
         #expect(UpdateChecker.isOfficialRemoteOriginURL(sshSchemeGit) == true)
         for badOrigin in [
             "",
