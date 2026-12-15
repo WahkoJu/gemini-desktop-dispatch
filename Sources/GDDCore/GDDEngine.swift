@@ -7,10 +7,17 @@ private func enginePosixStat(_ path: UnsafePointer<CChar>, _ buf: UnsafeMutableP
 
 public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable {
     case antigravity, codex, cli
+    internal static func nonEmptyEnv(_ env: [String: String], _ key: String) -> String? {
+        guard let trimmed = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     public static func detect(
         environment: [String: String] = ProcessInfo.processInfo.environment, clientName: String? = nil
     ) -> DaemonClientKind {
-        if let raw = environment["GDD_CLIENT_KIND"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        if let raw = nonEmptyEnv(environment, "GDD_CLIENT_KIND")?.lowercased(),
             let parsed = DaemonClientKind(rawValue: raw)
         {
             return parsed
@@ -20,12 +27,16 @@ public enum DaemonClientKind: String, Codable, Sendable, Equatable, CaseIterable
             if n.contains("antigravity") || n.contains("gemini") { return .antigravity }
             if n.contains("cli") { return .cli }
         }
-        if environment["CODEX_SESSION_ID"] != nil || environment["CODEX_HOME"] != nil || environment["CODEX_ENV"] != nil
+        if nonEmptyEnv(environment, "CODEX_SESSION_ID") != nil { return .codex }
+        if nonEmptyEnv(environment, "ANTIGRAVITY_SESSION_ID") != nil
+            || nonEmptyEnv(environment, "ANTIGRAVITY_CONVERSATION_ID") != nil
         {
+            return .antigravity
+        }
+        if nonEmptyEnv(environment, "CODEX_HOME") != nil || nonEmptyEnv(environment, "CODEX_ENV") != nil {
             return .codex
         }
-        return (environment["ANTIGRAVITY_SESSION_ID"] != nil || environment["ANTIGRAVITY_AGENT"] != nil)
-            ? .antigravity : .cli
+        return nonEmptyEnv(environment, "ANTIGRAVITY_AGENT") != nil ? .antigravity : .cli
     }
 }
 
@@ -72,13 +83,23 @@ public struct DaemonClientIdentity: Codable, Sendable, Equatable {
         let kind = DaemonClientKind.detect(environment: environment, clientName: clientName)
         let pid = Darwin.getpid()
         if kind == .cli {
-            let sid = (environment["GDD_SESSION_ID"] ?? fallbackSessionId ?? "").trimmingCharacters(
-                in: .whitespacesAndNewlines)
-            return DaemonClientIdentity(clientKind: .cli, sessionId: sid.isEmpty ? "global" : sid, clientPID: pid)
+            let envSid = DaemonClientKind.nonEmptyEnv(environment, "GDD_SESSION_ID")
+            let sid = envSid ?? (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let synthetic =
+                (envSid == nil && !sid.isEmpty) && (fallbackIsSynthetic || Self.looksLikeSyntheticMCPFallback(sid))
+            return DaemonClientIdentity(
+                clientKind: .cli, sessionId: sid.isEmpty ? "global" : sid, clientPID: pid,
+                isSyntheticSession: synthetic)
         }
-        if let envSid = [
-            environment["GDD_SESSION_ID"], environment["CODEX_SESSION_ID"], environment["ANTIGRAVITY_SESSION_ID"],
-        ].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+        let scopedEnvKeys: [String] =
+            switch kind {
+            case .codex: ["GDD_SESSION_ID", "CODEX_SESSION_ID"]
+            case .antigravity: ["GDD_SESSION_ID", "ANTIGRAVITY_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"]
+            case .cli: ["GDD_SESSION_ID"]
+            }
+        if let envSid = scopedEnvKeys.compactMap({
+            environment[$0]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }).first(where: { !$0.isEmpty }) {
             return DaemonClientIdentity(clientKind: kind, sessionId: envSid, clientPID: pid)
         }
         let clean = (fallbackSessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,22 +118,7 @@ public struct DaemonCLIOptions: Sendable, Equatable {
     public var outputJSON = false, noBackgroundKeeper = false, autoEnsure = false
     public init() {}
     public var resolvedStateDirURL: URL? {
-        if let raw = stateDirPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
-                .standardizedFileURL
-        }
-        for (raw, defPath, skipShort) in [
-            (lockPath, GDDPaths.defaultDaemonLockFilePath, false),
-            (socketPath, GDDPaths.defaultDaemonSocketFilePath, true),
-        ] {
-            if let p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty, p != defPath,
-                !(skipShort && GDDPaths.isShortSocketFallbackPath(p))
-            {
-                return URL(fileURLWithPath: NSString(string: p).expandingTildeInPath).deletingLastPathComponent()
-                    .standardizedFileURL
-            }
-        }
-        return nil
+        GDDPaths.resolveStateDirURL(stateDirPath: stateDirPath, socketPath: socketPath, lockPath: lockPath)
     }
 }
 
@@ -123,51 +129,52 @@ public enum DaemonCLIParseResult: Sendable, Equatable {
 }
 
 public enum DaemonCLIParser {
+    private static let allowedSubcommands: Set<String> = [
+        "serve", "status", "ping", "health", "stop", "off", "shutdown",
+    ]
+    private static let removedStageAliases: Set<String> = [
+        "stage-status", "stage-on", "stage-off", "park", "recall",
+    ]
+
     public static func isForegroundServeInvocation(args: [String]) -> Bool {
         guard case .options(let opts) = parse(args: args) else { return false }
         return (opts.subcommand ?? "serve") == "serve"
     }
 
     public static func parse(args: [String]) -> DaemonCLIParseResult {
-        var opts = DaemonCLIOptions()
-        var i = 0
-        func assign(_ k: String, _ v: String) -> Bool {
-            let p =
-                v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? v : NSString(string: v).expandingTildeInPath
-            if k == "--socket" {
-                opts.socketPath = p
-            } else if k == "--lock" {
-                opts.lockPath = p
-            } else if k == "--state-dir" {
-                opts.stateDirPath = p
-            } else {
-                return false
-            }
-            return true
+        let wantJSON = args.contains("--json")
+        let parsed: ParsedCLIArgs
+        do {
+            parsed = try CLIParser.parse(
+                args,
+                valued: ["--socket", "--lock", "--state-dir"],
+                allowedFlags: ["--json", "--no-queue-keeper", "--no-keeper", "--auto-ensure"],
+                helpTokens: ["-h", "--help", "help"],
+                commandLabel: "`gdd daemon`"
+            )
+        } catch {
+            return .error(message: error.localizedDescription, outputJSON: wantJSON)
         }
-        while i < args.count {
-            let a = args[i]
-            if a == "--json" {
-                opts.outputJSON = true
-            } else if a == "--no-queue-keeper" || a == "--no-keeper" {
-                opts.noBackgroundKeeper = true
-            } else if a == "--auto-ensure" {
-                opts.autoEnsure = true
-            } else if ["-h", "--help", "help"].contains(a) {
-                return .helpRequested
-            } else if let eq = a.firstIndex(of: "="), assign(String(a[..<eq]), String(a[a.index(after: eq)...])) {
-            } else if ["--socket", "--lock", "--state-dir"].contains(a) {
-                guard i + 1 < args.count else {
-                    return .error(message: "Missing value for \(a).", outputJSON: opts.outputJSON)
-                }
-                _ = assign(a, args[i + 1])
-                i += 1
-            } else if !a.hasPrefix("-"), opts.subcommand == nil {
-                opts.subcommand = a.lowercased()
-            } else {
-                return .error(message: "Unknown argument '\(a)' for `gdd daemon`.", outputJSON: opts.outputJSON)
+        if parsed.helpRequested { return .helpRequested }
+        var opts = DaemonCLIOptions()
+        opts.outputJSON = parsed.has("--json")
+        opts.noBackgroundKeeper = parsed.has("--no-queue-keeper") || parsed.has("--no-keeper")
+        opts.autoEnsure = parsed.has("--auto-ensure")
+        opts.socketPath = parsed.expandedPath("--socket")
+        opts.lockPath = parsed.expandedPath("--lock")
+        opts.stateDirPath = parsed.expandedPath("--state-dir")
+        if let first = parsed.positional.first {
+            let cmd = first.lowercased()
+            guard allowedSubcommands.contains(cmd) else {
+                let hint = removedStageAliases.contains(cmd) ? " Use `gdd stage ...` instead." : ""
+                return .error(message: "Unknown daemon subcommand '\(first)'.\(hint)", outputJSON: opts.outputJSON)
             }
-            i += 1
+            if parsed.positional.count > 1 {
+                return .error(
+                    message: "Unknown argument '\(parsed.positional[1])' for `gdd daemon`.",
+                    outputJSON: opts.outputJSON)
+            }
+            opts.subcommand = cmd
         }
         return .options(opts)
     }
@@ -188,7 +195,7 @@ public struct DaemonHealthSnapshot: Codable, Sendable, Equatable {
 }
 
 public enum DaemonRPCMethod: String, Codable, Sendable, Equatable {
-    case ping, health, stage, dispatch, inspect, shutdown
+    case ping, health, stage, dispatch, inspect, gc, shutdown
     case continueTool = "continue"
 }
 
@@ -221,7 +228,9 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
         switch method {
         case .ping, .health: return true
         case .stage:
-            return stageDirective.map { [.status, .ensure, .park, .recall, .releaseHold, .configure].contains($0.action) }
+            return stageDirective.map {
+                [.status, .ensure, .park, .recall, .releaseHold, .configure].contains($0.action)
+            }
                 ?? false
         case .inspect:
             return (obj["set_profile"] == nil || obj["set_profile"] == .null)
@@ -233,6 +242,7 @@ public struct DaemonRPCRequest: Codable, Sendable, Equatable {
             else { return false }
             let act = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return act == nil || ["wait", "tick", "harvest"].contains(act)
+        case .gc: return obj["dry_run"]?.boolValue == true
         case .dispatch, .shutdown: return false
         }
     }
@@ -353,10 +363,8 @@ public final class DaemonUpgradeWatcher: Sendable {
         self.statProvider = statProvider
     }
 
-    public static func liveForCurrentProcess(environment: [String: String] = ProcessInfo.processInfo.environment)
-        -> DaemonUpgradeWatcher?
-    {
-        guard environment["GDD_DISABLE_DAEMON_UPGRADE_WATCH"] != "1", let path = resolveExecutablePath(),
+    public static func liveForCurrentProcess() -> DaemonUpgradeWatcher? {
+        guard let path = resolveExecutablePath(),
             case .stat(let st) = liveStat(path), (st.st_mode & S_IFMT) == S_IFREG, (st.st_mode & 0o022) == 0
         else { return nil }
         return DaemonUpgradeWatcher(
@@ -393,6 +401,7 @@ public final class GDDEngine: Sendable {
     private struct EngineState {
         var lifecycle: DaemonEngineLifecycleState = .running, atomicWriteInFlight = 0, recoveredInFlightCount = 0
         var detectedUpgradeFingerprint: BinaryFingerprint?
+        var coldUpdateTask: Task<Void, Never>?
         var sessions: [String: SessionNamespaceRecord] = [:], waiterTasks: [UUID: Task<ToolCallOutcome, Never>] = [:]
     }
 
@@ -411,18 +420,23 @@ public final class GDDEngine: Sendable {
         executor.pipeline.uiActor.installAtomicWriteHooks(
             begin: { [weak self] in self?.adjustInFlight(1) }, end: { [weak self] in self?.adjustInFlight(-1) })
         executor.pipeline.setShouldAutoDrainProvider { [weak self] in self?.lifecycleState == .running }
+        let stateDir = executor.profileStateDir ?? executor.pipeline.configStateDir
+        let bootTask = Task.detached(priority: .utility) { _ = await UpdateChecker.refreshIfDue(stateDir: stateDir) }
+        state.withLock { $0.coldUpdateTask = bootTask }
     }
     public convenience init(
         driver: any GeminiDriving, ledger: LedgerStore, workspace: WorkspaceEngine? = nil,
         stageController: (any StageControlling)? = nil, uiActor: UIActor = UIActor(),
-        apiClient: ApiMediaClient = ApiMediaClient(), upgradeWatcher: DaemonUpgradeWatcher? = nil,
+        automationState: StageAutomationState = .shared,
+        upgradeWatcher: DaemonUpgradeWatcher? = nil,
         pollIntervalNanoseconds: UInt64 = 400_000_000, deadlineOverrideSeconds: TimeInterval? = nil,
         unreadVerifyDelayNanoseconds: UInt64 = 150_000_000, profileStateDir: URL? = nil, slotsRoot: URL? = nil,
         daemonPID: Int32 = Darwin.getpid(),
         environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment }
     ) throws {
         let exec = try ToolExecutor(
-            driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace, apiClient: apiClient,
+            driver: driver, uiActor: uiActor, ledger: ledger, workspace: workspace,
+            automationState: automationState,
             pollIntervalNanoseconds: pollIntervalNanoseconds, deadlineOverrideSeconds: deadlineOverrideSeconds,
             unreadVerifyDelayNanoseconds: unreadVerifyDelayNanoseconds, profileStateDir: profileStateDir,
             slotsRoot: slotsRoot, environmentProvider: environmentProvider)
@@ -434,10 +448,6 @@ public final class GDDEngine: Sendable {
     public var inFlightOperationCount: Int { state.withLock { $0.atomicWriteInFlight } }
     public var activeWaiterCount: Int { state.withLock { $0.waiterTasks.count } }
     public var isDrainingForUpgrade: Bool { state.withLock { $0.lifecycle == .drainingForUpgrade } }
-
-    public func activeSessions() -> [SessionNamespaceRecord] {
-        state.withLock { Array($0.sessions.values).sorted { $0.sessionId < $1.sessionId } }
-    }
 
     private func adjustInFlight(_ delta: Int) {
         state.withLock { $0.atomicWriteInFlight = max(0, $0.atomicWriteInFlight + delta) }
@@ -464,11 +474,12 @@ public final class GDDEngine: Sendable {
         return recovered
     }
     @discardableResult
-    public func tickBackgroundKeeper(now: Double = Date().timeIntervalSince1970) async -> BackgroundKeeperTickReport {
+    public func tickBackgroundKeeper(now: Double? = nil) async -> BackgroundKeeperTickReport {
         guard beginOperation(allowDuringDrain: false) else { return BackgroundKeeperTickReport(shortCircuited: true) }
         defer { adjustInFlight(-1) }
-        let report = await executor.pipeline.tickBackgroundKeeper(now: now)
-        await executor.pipeline.flushPendingUnreadDotsIfIdle()
+        let keeperNow = now ?? executor.pipeline.nowProvider()
+        let report = await executor.pipeline.tickBackgroundKeeper(now: keeperNow)
+        await executor.pipeline.flushPendingUnreadDotsIfIdle(now: now ?? executor.pipeline.nowProvider())
         return report
     }
     @discardableResult
@@ -487,7 +498,13 @@ public final class GDDEngine: Sendable {
         beginDraining(forUpgrade: true, detectedFingerprint: detectedFingerprint)
     }
 
-    public func markStopped() { transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true) }
+    public func markStopped() {
+        state.withLock { s -> Task<Void, Never>? in
+            defer { s.coldUpdateTask = nil }
+            return s.coldUpdateTask
+        }?.cancel()
+        transitionToNonRunning(target: .stopped, fingerprint: nil, forceStop: true)
+    }
 
     private func transitionToNonRunning(
         target: DaemonEngineLifecycleState, fingerprint: BinaryFingerprint?, forceStop: Bool
@@ -557,7 +574,8 @@ public final class GDDEngine: Sendable {
         case .stage:
             let dir = request.stageDirective ?? .status
             let isStopLike =
-                (dir.action == .stop || (dir.action == .configure && dir.backendPreference == StageBackendPreference.none))
+                (dir.action == .stop
+                    || (dir.action == .configure && dir.backendPreference == StageBackendPreference.none))
             guard
                 beginOperation(
                     allowDuringDrain: [.status, .stop, .recall, .releaseHold].contains(dir.action) || isStopLike)
@@ -570,13 +588,23 @@ public final class GDDEngine: Sendable {
                 ?? (isStopLike
                     ? StageOutcome(ok: true, message: "Stage stopped.")
                     : StageOutcome(ok: false, message: "Stage controller unavailable.", errorCode: "STAGE_UNAVAILABLE"))
-            if (isStopLike || dir.action == .configure), lifecycleState != .stopped, var st = out.status {
+            if isStopLike || dir.action == .configure, lifecycleState != .stopped, var st = out.status {
                 (st.daemonRunning, st.daemonPID) = (true, st.daemonPID ?? daemonPID)
                 out.status = st
             }
             return DaemonRPCResponse(
                 requestId: request.requestId, ok: out.ok, lifecycleState: lifecycleState, stageOutcome: out,
                 errorCode: out.errorCode, errorMessage: out.ok ? nil : out.message)
+        case .gc:
+            let gcReq = SidebarGCRequest.fromJSON(request.arguments)
+            if gcReq.dryRun {
+                let res = await executor.pipeline.runSidebarGC(gcReq, isBackgroundAuto: false)
+                return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
+            }
+            guard beginOperation(allowDuringDrain: false) else { return drainingRejectionResponse(for: request) }
+            defer { adjustInFlight(-1) }
+            let res = await executor.pipeline.runSidebarGC(gcReq, isBackgroundAuto: false)
+            return makeToolResponse(request.requestId, ToolCallOutcome(payload: res.toJSON(), isError: false))
         case .dispatch, .continueTool, .inspect:
             if request.method == .continueTool && request.isBlockingReadOnlyWait {
                 return await executeCancellableWaitRPC(request)
@@ -643,8 +671,8 @@ public final class GDDEngine: Sendable {
         }
         _ = state.withLock { $0.waiterTasks.removeValue(forKey: id) }
         if lifecycleState != .running, out.isError,
-            (task.isCancelled || out.payload["error_code"]?.stringValue == "cancelled"
-                || out.payload["error"]?.stringValue?.lowercased().contains("cancel") == true)
+            task.isCancelled || out.payload["error_code"]?.stringValue == "cancelled"
+                || out.payload["error"]?.stringValue?.lowercased().contains("cancel") == true
         {
             return drainingRejectionResponse(for: request)
         }

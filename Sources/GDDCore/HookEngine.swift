@@ -1,9 +1,9 @@
 import Foundation
 
-/// Zero-AppKit lifecycle hook engine for Antigravity and Codex (~4ms in-process via pure read-only SQLite WAL).
+/// Zero-AppKit lifecycle hook engine for Antigravity and Codex via single-source SQLite WAL.
 ///
-/// Never mutates the main ledger database or opens AppKit; uses `HookStateStore` for session-scoped
-/// intent hints and enforces multi-track completion barriers on `Stop` events.
+/// Read-only probes strictly open the ledger with `SQLITE_OPEN_READONLY`; intent and sticky-session
+/// mutations use a bounded 50ms WAL busy timeout and fail open on lock contention so hosts never block.
 public enum HookEngine {
     private static let emptyJSON = Data("{}\n".utf8)
     private static let quickExemptCues = ["什么时间", "谁操作", "查一下", "看一下状态", "翻译这句", "什么意思", "怎么读", "状态", "看板"]
@@ -29,22 +29,13 @@ public enum HookEngine {
         switch ev {
         case "pretooluse", "pre_tool_use": return decisionJSON("ask")
         case "codex-prompt", "codex_prompt", "userpromptsubmit", "user_prompt_submit":
-            let sid = (inputObj["session_id"]?.stringValue ?? inputObj["conversationId"]?.stringValue ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !sid.isEmpty {
-                saveTurnAndSticky(
-                    convId: sid,
-                    prompt: (inputObj["prompt"]?.stringValue ?? inputObj["lastUserInput"]?.stringValue ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines), ttl: 1800, sticky: nil, stateDir: stateDir,
-                    now: Date().timeIntervalSince1970)
-            }
-            return emptyJSON
+            return handleCodexPrompt(inputObj, stateDir: stateDir)
         case "preinvocation", "pre_invocation":
             let (invNum, userInput) = (
                 inputObj["invocationNum"]?.intValue ?? 0,
                 (inputObj["lastUserInput"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            guard (invNum == 0 || invNum == 4), !userInput.isEmpty else { return emptyJSON }
+            guard invNum == 0 || invNum == 4, !userInput.isEmpty else { return emptyJSON }
             let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)
             return (invNum == 4 && ro == nil)
                 ? emptyJSON
@@ -60,11 +51,6 @@ public enum HookEngine {
             return handleStop(inputObj, ledger: ro, stateDir: stateDir, slotsRoot: slotsRoot)
         default: return emptyJSON
         }
-    }
-
-    public static func inspectReadOnlySummary(stateDir: URL? = nil, sessionId: String? = nil) -> QuickAttentionSummary {
-        LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50)?.quickAttentionSummary(
-            sessionId: sessionId) ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
     }
 
     internal static func classifyUserPrompt(_ userInput: String) -> (
@@ -98,23 +84,35 @@ public enum HookEngine {
         return (hasAtG, lower.contains("/swarm"), lower.contains("/grill-me"), isFinalize, isQuickExempt, isHeavy)
     }
 
-    private static func loadMergedSticky(convId: String, ledger: LedgerStore?, stateDir: URL?, now: Double)
-        -> SessionStickyRecord
-    {
-        ledger?.getStickySession(convId) ?? HookStateStore.load(stateDir: stateDir).stickySessions[convId]
+
+    private static func loadSticky(convId: String, ledger: LedgerStore?, now: Double) -> SessionStickyRecord {
+        ledger?.getStickySession(convId)
             ?? SessionStickyRecord(conversationId: convId, stickyActive: false, phase: "explore", updatedAt: now)
     }
 
     private static func saveTurnAndSticky(
-        convId: String, prompt: String, ttl: Double, sticky: SessionStickyRecord?, stateDir: URL?, now: Double
+        convId: String, prompt: String, ttl: Double, sticky: SessionStickyRecord?,
+        writer: LedgerStore?, now: Double
     ) {
+        guard let writer else { return }
         let br = CommandParser.extractHumanBracketOverride(from: prompt)
-        HookStateStore.mutate(stateDir: stateDir, now: now) { state in
-            state.turnIntents[convId] = TurnIntentRecord(
+        try? writer.upsertTurnIntent(
+            TurnIntentRecord(
                 conversationId: convId, allowDowngrade: br.allowDowngrade, explicitModel: br.model,
-                explicitLevel: br.level, updatedAt: now, expiresAt: now + ttl)
-            if let sticky { state.stickySessions[convId] = sticky }
+                explicitLevel: br.level, updatedAt: now, expiresAt: now + ttl))
+        if let sticky { try? writer.upsertStickySession(sticky) }
+    }
+
+    private static func handleCodexPrompt(_ inputObj: [String: JSONValue], stateDir: URL?) -> Data {
+        let now = Date().timeIntervalSince1970
+        let sid = (inputObj["session_id"]?.stringValue ?? inputObj["conversationId"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = (inputObj["prompt"]?.stringValue ?? inputObj["lastUserInput"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sid.isEmpty, let writer = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50) {
+            saveTurnAndSticky(convId: sid, prompt: prompt, ttl: 1800, sticky: nil, writer: writer, now: now)
         }
+        return emptyJSON
     }
 
     private static func approvalNotice(_ label: String, _ r: RunRecord) -> String {
@@ -129,13 +127,11 @@ public enum HookEngine {
         _ input: [String: JSONValue], invNum: Int, userInput: String, ledger: LedgerStore?, stateDir: URL?
     ) -> Data {
         let rawConv = (input["conversationId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let (now, convId, profile) = (
-            Date().timeIntervalSince1970, rawConv.isEmpty ? "default" : rawConv, ProfileStore.load(stateDir: stateDir)
-        )
-        let envP = ProcessInfo.processInfo.environment["GDD_PROACTIVE_HOOK"]?.trimmingCharacters(
-            in: .whitespacesAndNewlines
-        ).lowercased()
-        let proactive = (envP == "1" || envP == "true") || (envP != "0" && envP != "false" && profile == .power)
+        let now = Date().timeIntervalSince1970
+        let convId = rawConv.isEmpty ? "default" : rawConv
+        let config = GDDConfigStore.load(stateDir: stateDir)
+        let profile = config.profile
+        let proactive = config.effectiveProactiveHook
         let (cls, slots, queuedCount) = (
             classifyUserPrompt(userInput), ledger?.loadAllSlots() ?? [], ledger?.queuedRunCount() ?? 0
         )
@@ -143,7 +139,7 @@ public enum HookEngine {
         let idleSlots =
             slots.isEmpty ? WorkspaceEngine.defaultSlotCount : slots.filter { $0.isClaimable(at: now) }.count
         let queueNote = queuedCount > 0 ? "，排队 \(queuedCount)" : ""
-        var sticky = loadMergedSticky(convId: convId, ledger: ledger, stateDir: stateDir, now: now)
+        var sticky = loadSticky(convId: convId, ledger: ledger, now: now)
         if sticky.stickyActive && (now - sticky.updatedAt) > 1800 && !cls.hasAtG {
             sticky.stickyActive = false
             sticky.phase = "explore"
@@ -155,17 +151,38 @@ public enum HookEngine {
             else { return emptyJSON }
             sticky.midTurnKey = turnKey
             sticky.updatedAt = now
-            let frozen = sticky
-            HookStateStore.mutate(stateDir: stateDir, now: now) { $0.stickySessions[convId] = frozen }
+            if let writer = LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50) {
+                try? writer.upsertStickySession(sticky)
+            }
             return injectSystemMessage(
                 "[gdd] 本轮已连续执行 5 步且桌面端 \(idleSlots)/\(totalSlots) 槽位空闲\(queueNote)（\(profile.rawValue) 档）。若后续仍需写长报告/原型/多文件改造或深度盲审，请立即免建子代理直调 dispatch 整包转交桌面端。"
             )
         }
         let attention =
-            ledger?.quickAttentionSummary(sessionId: convId)
+            ledger?.quickAttentionSummary(sessionId: convId, now: now)
             ?? QuickAttentionSummary(approvalRuns: [], pendingDeliveryRuns: 0)
         var (globalHint, globalDigest, hint, digestKey, stickyDirty) = (String?.none, "", String?.none, "", cls.hasAtG)
-        if let ro = ledger, attention.approvalRuns.isEmpty && attention.pendingDeliveryRuns == 0 {
+        if !attention.approvalRuns.isEmpty || attention.pendingDeliveryRuns > 0 {
+            var (gParts, dParts) = ([String](), [String]())
+            if let appr = attention.approvalRuns.first {
+                dParts.append("approval:\(appr.runId):\(Int(appr.updatedAt))")
+                gParts.append(approvalNotice("桌面端任务", appr))
+            } else if let ro = ledger,
+                let gAppr = ro.pendingAttentionRuns(sessionId: nil, sinceEpoch: now - 86_400, limit: 5).approvalRuns
+                    .first
+            {
+                dParts.append("global-approval:\(gAppr.runId):\(Int(gAppr.updatedAt))")
+                gParts.append(approvalNotice("后台任务", gAppr))
+            }
+            if attention.pendingDeliveryRuns > 0 {
+                let idsTag = attention.pendingDeliveryRunIds.joined(separator: ",")
+                dParts.append("pending:\(attention.pendingDeliveryRuns):\(idsTag)")
+                gParts.append(
+                    "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。")
+            }
+            globalDigest = dParts.joined(separator: "+")
+            globalHint = gParts.joined(separator: " ")
+        } else if let ro = ledger {
             let global = ro.pendingAttentionRuns(sessionId: nil, sinceEpoch: now - 86_400, limit: 5)
             var (gParts, dParts) = ([String](), [String]())
             if let appr = global.approvalRuns.first {
@@ -184,13 +201,7 @@ public enum HookEngine {
             }
         }
         let slotTag = "\(fnv1a64Hex(userInput)):\(idleSlots):\(totalSlots):\(queuedCount)"
-        if let appr = attention.approvalRuns.first {
-            digestKey = "approval:\(appr.runId)"
-            hint = approvalNotice("桌面端任务", appr)
-        } else if attention.pendingDeliveryRuns > 0 {
-            digestKey = "pending:\(attention.pendingDeliveryRuns)"
-            hint = "[gdd] 桌面端有 \(attention.pendingDeliveryRuns) 个已完成产物待交付验收，请调用 inspect/continue 读取结果。"
-        } else if cls.hasAtG {
+        if cls.hasAtG {
             sticky.stickyActive = true
             sticky.phase = cls.hasGrillMe ? "explore" : "build"
             sticky.updatedAt = now
@@ -230,11 +241,16 @@ public enum HookEngine {
                 "[gdd] 命中重活且桌面端有 \(idleSlots)/\(totalSlots) 空闲槽位\(queueNote)（\(profile.rawValue) 档）。免建子代理，限 2 步定界后优先直调 dispatch 整包派发；若确不适合外包，须先用一句话说明原因。"
         }
         var emitted: [String] = []
-        if let gHint = globalHint, !globalDigest.isEmpty, sticky.lastGlobalDigest != globalDigest {
-            emitted.append(gHint)
-            sticky.lastGlobalDigest = globalDigest
+        if let gHint = globalHint, !globalDigest.isEmpty {
+            if sticky.lastGlobalDigest != globalDigest {
+                emitted.append(gHint)
+                sticky.lastGlobalDigest = globalDigest
+                stickyDirty = true
+                if hint == nil { sticky.lastDigest = globalDigest }
+            }
+        } else if sticky.lastGlobalDigest != nil {
+            sticky.lastGlobalDigest = nil
             stickyDirty = true
-            if hint == nil { sticky.lastDigest = globalDigest }
         }
         if let lHint = hint, !digestKey.isEmpty, sticky.lastDigest != digestKey {
             emitted.append(lHint)
@@ -249,8 +265,8 @@ public enum HookEngine {
         {
             if stickyDirty { sticky.updatedAt = now }
             saveTurnAndSticky(
-                convId: convId, prompt: userInput, ttl: 600, sticky: stickyDirty ? sticky : nil, stateDir: stateDir,
-                now: now)
+                convId: convId, prompt: userInput, ttl: 600, sticky: stickyDirty ? sticky : nil,
+                writer: LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50), now: now)
         }
         return emitted.isEmpty ? emptyJSON : injectSystemMessage(emitted.joined(separator: " "))
     }
@@ -273,31 +289,36 @@ public enum HookEngine {
         return (v, false)
     }
 
+    private static func aggregateStopDigest(prefix: String = "", candidates: [RunRecord]) -> String {
+        let joined = candidates.map { "\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)" }
+            .sorted().joined(separator: ",")
+        return prefix.isEmpty ? joined : "\(prefix):\(joined)"
+    }
+
     private static func claimStopDigest(
-        _ convId: String, digest: String, ledger: LedgerStore, stateDir: URL?, now: Double
+        _ convId: String, digest: String, ledger: LedgerStore, writer: LedgerStore?, stateDir: URL?, now: Double
     ) -> Bool {
-        var sticky = loadMergedSticky(convId: convId, ledger: ledger, stateDir: stateDir, now: now)
+        var sticky = loadSticky(convId: convId, ledger: ledger, now: now)
         guard sticky.lastStopDigest != digest else { return false }
         sticky.stickyActive = true
         sticky.lastStopDigest = digest
         sticky.updatedAt = now
-        let frozen = sticky
-        HookStateStore.mutate(stateDir: stateDir, now: now) { $0.stickySessions[convId] = frozen }
-        return true
+        guard let target = writer ?? LedgerStore.openForHookWrite(stateDir: stateDir, busyTimeoutMs: 50) else {
+            return false
+        }
+        do {
+            try target.upsertStickySession(sticky)
+            return true
+        } catch {
+            return false
+        }
     }
 
-    private static func dispatchCodexStop(_ input: [String: JSONValue], stateDir: URL?, slotsRoot: URL?) -> Data {
-        guard input["stop_hook_active"]?.boolValue != true else { return emptyJSON }
-        let sid = (input["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sid.isEmpty, let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
-            return emptyJSON
-        }
-        let (now, ws) = (
-            Date().timeIntervalSince1970,
-            WorkspaceEngine(ledger: ro, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
-        )
+    private static func resolveCodexStopBlockReason(
+        sid: String, ro: LedgerStore, ws: WorkspaceEngine, stateDir: URL?, now: Double
+    ) -> String? {
         let recent = ro.recentSessionRuns(sessionId: sid, sinceEpoch: now - 2700, limit: 24)
-        guard !recent.isEmpty else { return emptyJSON }
+        guard !recent.isEmpty else { return nil }
         var virtualDone = Set<String>()
         var attentionCandidates: [RunRecord] = []
         for r in recent {
@@ -308,16 +329,15 @@ public enum HookEngine {
                 attentionCandidates.append(hit.record)
             }
         }
-        if let first = attentionCandidates.first(where: {
+        if let first = attentionCandidates.first,
             claimStopDigest(
-                sid, digest: "codex:\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)", ledger: ro,
-                stateDir: stateDir, now: now)
-        }) {
-            let reason =
-                first.status == .needsApproval
+                sid, digest: aggregateStopDigest(prefix: "codex", candidates: attentionCandidates),
+                ledger: ro, writer: nil, stateDir: stateDir, now: now)
+        {
+            return first.status == .needsApproval
                 ? stopApprovalReason(first)
-                : "桌面端任务 \(first.runId) 已完成待交付，请调用 continue(action: \"harvest\", job_id: \"\(first.runId)\") 读取结果并核对后再回复用户。"
-            return decisionJSON("block", reason: reason)
+                : "桌面端任务 \(first.runId) 已完成待交付，请调用 "
+                    + "continue(action: \"harvest\", job_id: \"\(first.runId)\") 读取结果并核对后再回复用户。"
         }
         let isActive: (RunRecord) -> Bool = {
             ($0.status == .running || $0.status == .queued) && !virtualDone.contains($0.runId)
@@ -347,15 +367,30 @@ public enum HookEngine {
         let sorted = pendingIds.sorted()
         guard !sorted.isEmpty,
             claimStopDigest(
-                sid, digest: "codex-partial:\(completedCount):\(sorted.joined(separator: ","))", ledger: ro,
-                stateDir: stateDir, now: now)
-        else { return emptyJSON }
+                sid, digest: "codex-partial:\(completedCount):\(sorted.joined(separator: ","))",
+                ledger: ro, writer: nil, stateDir: stateDir, now: now)
+        else { return nil }
         let quoted = sorted.map { "\"\($0)\"" }.joined(separator: ", ")
-        return decisionJSON(
-            "block",
-            reason:
-                "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，但仍有 \(sorted.count) 路正在运行/排队（\(sorted.joined(separator: ", "))）。请先调用单条 MCP 工具 `continue(action: \"wait\", job_ids: [\(quoted)], wait_mode: \"all\", wait_seconds: 1500)` 零轮询一口气等齐全部并发路（直到 `all_terminal: true`），汇总比对全部结果后再回复用户，勿提前结束会话。"
-        )
+        return "本会话多路并发任务尚未全部完成：已有 \(completedCount) 路结束，"
+            + "但仍有 \(sorted.count) 路正在运行/排队（\(sorted.joined(separator: ", "))）。"
+            + "请先调用单条 MCP 工具 "
+            + "`continue(action: \"wait\", job_ids: [\(quoted)], wait_mode: \"all\", wait_seconds: 1500)` "
+            + "零轮询一口气等齐全部并发路（直到 `all_terminal: true`），"
+            + "汇总比对全部结果后再回复用户，勿提前结束会话。"
+    }
+
+    private static func dispatchCodexStop(_ input: [String: JSONValue], stateDir: URL?, slotsRoot: URL?) -> Data {
+        guard input["stop_hook_active"]?.boolValue != true else { return emptyJSON }
+        let sid = (input["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty, let ro = LedgerStore.openReadOnlyIfPresent(stateDir: stateDir, busyTimeoutMs: 50) else {
+            return emptyJSON
+        }
+        let now = Date().timeIntervalSince1970
+        let ws = WorkspaceEngine(ledger: ro, slotsRoot: slotsRoot ?? GDDPaths.defaultSlotsRootURL)
+        if let blockReason = resolveCodexStopBlockReason(sid: sid, ro: ro, ws: ws, stateDir: stateDir, now: now) {
+            return decisionJSON("block", reason: blockReason)
+        }
+        return emptyJSON
     }
 
     private static func handleStop(_ input: [String: JSONValue], ledger: LedgerStore, stateDir: URL?, slotsRoot: URL?)
@@ -374,12 +409,10 @@ public enum HookEngine {
                     peekSlotBeaconRecord(for: $0, ws: ws)?.record
                 })
         }
-        guard
-            let first = candidates.first(where: {
-                claimStopDigest(
-                    convId, digest: "\($0.runId):\($0.status.rawValue):\($0.deliveryState.rawValue)", ledger: ledger,
-                    stateDir: stateDir, now: now)
-            })
+        guard let first = candidates.first,
+            claimStopDigest(
+                convId, digest: aggregateStopDigest(candidates: candidates), ledger: ledger, writer: nil,
+                stateDir: stateDir, now: now)
         else { return decisionJSON("stop") }
         return decisionJSON(
             "continue",

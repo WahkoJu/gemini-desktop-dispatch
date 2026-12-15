@@ -1,15 +1,44 @@
 @preconcurrency import CoreFoundation
 import Foundation
 import GDDCore
+import os
 
 /// Zero-UI macOS bookmark reader for `com.google.GeminiMacOS` authorized Task-mode folders.
 public enum BookmarkReader {
     public static let geminiBundleIdentifier = "com.google.GeminiMacOS"
     private static let bookmarkKeySuffix = "_connected_folders_bookmarks"
     private static let bookmarkMagic: [UInt8] = [0x62, 0x6F, 0x6F, 0x6B]
+    private static let liveCacheTTLNanoseconds: UInt64 = 3_000_000_000
+    private struct LiveFolderCache: Sendable {
+        var fetchedAtUptimeNs: UInt64 = 0
+        var plistMtime: TimeInterval?
+        var accountConfigMtime: TimeInterval?
+        var entries: [AuthorizedFolderEntry] = []
+        var valid = false
+    }
+    private static let liveCache = OSAllocatedUnfairLock<LiveFolderCache>(initialState: LiveFolderCache())
+
+    public static func invalidateLiveCache() {
+        liveCache.withLock {
+            $0.valid = false
+            $0.entries = []
+        }
+    }
 
     public enum AliasSource: String, Sendable, Equatable {
         case accountConfig, chatStoreMtime, authMtime, plistKeys, defaultFallback
+    }
+
+    private static func defaultLiveCacheMtimes() -> (plist: TimeInterval?, accountConfig: TimeInterval?) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let plistURL = home.appendingPathComponent("Library/Preferences/\(geminiBundleIdentifier).plist")
+        let acctURL = home.appendingPathComponent(
+            "Library/Application Support/\(geminiBundleIdentifier)/account_config")
+        let plistMtime = (try? plistURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970
+        let acctMtime = (try? acctURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970
+        return (plistMtime, acctMtime)
     }
 
     public static func readAuthorizedFolders(
@@ -20,28 +49,58 @@ public enum BookmarkReader {
                 at: plistURL, fallbackAlias: nil, appSupportDir: appSupportDir, cachesDir: cachesDir,
                 requireExistingDirectory: requireExistingDirectory)
         }
+        let useLiveCache = (appSupportDir == nil && cachesDir == nil && requireExistingDirectory)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let curMtimes: (plist: TimeInterval?, accountConfig: TimeInterval?) =
+            useLiveCache ? defaultLiveCacheMtimes() : (nil, nil)
+        if useLiveCache,
+            let cached = liveCache.withLock({ c -> [AuthorizedFolderEntry]? in
+                guard c.valid, nowNs >= c.fetchedAtUptimeNs,
+                    (nowNs - c.fetchedAtUptimeNs) < liveCacheTTLNanoseconds,
+                    c.plistMtime == curMtimes.plist,
+                    c.accountConfigMtime == curMtimes.accountConfig
+                else { return nil }
+                return c.entries
+            })
+        {
+            return cached
+        }
         let (alias, source) = detectActiveUserAlias(plistDict: nil, appSupportDir: appSupportDir, cachesDir: cachesDir)
         let bundleID = geminiBundleIdentifier as CFString
         CFPreferencesAppSynchronize(bundleID)
+        let resolved: [AuthorizedFolderEntry]
         if let dict = CFPreferencesCopyAppValue("\(alias)\(bookmarkKeySuffix)" as CFString, bundleID) as? [String: Any]
         {
-            return decodeBookmarkDictionary(dict, requireExistingDirectory: requireExistingDirectory)
-        }
-        if let keys =
+            resolved = decodeBookmarkDictionary(dict, requireExistingDirectory: requireExistingDirectory)
+        } else if let keys =
             (CFPreferencesCopyKeyList(bundleID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String])?.filter(
                 { extractBookmarkKeyAlias($0) != nil }), !keys.isEmpty
         {
-            guard source == .defaultFallback,
+            if source == .defaultFallback,
                 let best = bestRankedBookmarkEntry(
                     keys: keys, lookup: { CFPreferencesCopyAppValue($0 as CFString, bundleID) as? [String: Any] })
-            else { return [] }
-            return decodeBookmarkDictionary(best.dict, requireExistingDirectory: requireExistingDirectory)
+            {
+                resolved = decodeBookmarkDictionary(best.dict, requireExistingDirectory: requireExistingDirectory)
+            } else {
+                resolved = []
+            }
+        } else {
+            let defaultPlist = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+                "Library/Preferences/\(geminiBundleIdentifier).plist")
+            resolved = resolveFromPlist(
+                at: defaultPlist, fallbackAlias: source == .defaultFallback ? nil : alias, appSupportDir: appSupportDir,
+                cachesDir: cachesDir, requireExistingDirectory: requireExistingDirectory)
         }
-        let defaultPlist = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-            "Library/Preferences/\(geminiBundleIdentifier).plist")
-        return resolveFromPlist(
-            at: defaultPlist, fallbackAlias: source == .defaultFallback ? nil : alias, appSupportDir: appSupportDir,
-            cachesDir: cachesDir, requireExistingDirectory: requireExistingDirectory)
+        if useLiveCache {
+            liveCache.withLock {
+                $0.fetchedAtUptimeNs = nowNs
+                $0.plistMtime = curMtimes.plist
+                $0.accountConfigMtime = curMtimes.accountConfig
+                $0.entries = resolved
+                $0.valid = true
+            }
+        }
+        return resolved
     }
 
     public static func parseAccountConfigActiveAlias(_ raw: Data) -> String? {
@@ -132,27 +191,7 @@ public enum BookmarkReader {
     public static func normalizePath(_ rawPath: String) -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let standardized = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
-        var out = standardized
-        var current = URL(fileURLWithPath: standardized)
-        var missingTail: [String] = []
-        while true {
-            if let ptr = current.path.withCString({ Darwin.realpath($0, nil) }) {
-                defer { Darwin.free(ptr) }
-                let base = String(cString: ptr)
-                out =
-                    missingTail.isEmpty
-                    ? base
-                    : missingTail.reversed().reduce(URL(fileURLWithPath: base)) { $0.appendingPathComponent($1) }
-                        .standardizedFileURL.path
-                break
-            }
-            let comp = current.lastPathComponent
-            let parent = current.deletingLastPathComponent()
-            if current.path == "/" || comp.isEmpty || comp == "/" || parent.path == current.path { break }
-            missingTail.append(comp)
-            current = parent
-        }
+        var out = Security.canonicalizePath(trimmed)
         while out.count > 1 && out.hasSuffix("/") { out.removeLast() }
         return out
     }

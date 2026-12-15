@@ -58,8 +58,6 @@ public struct AXNode: Codable, Sendable, Equatable {
     public var primaryLabel: String? { Self.trimmed([description, title, value]).first }
 }
 
-public typealias AXSnapshot = AXNode
-
 public struct AXElementHandle: @unchecked Sendable, Equatable {
     public let element: AXUIElement
     public init(_ element: AXUIElement) { self.element = element }
@@ -81,9 +79,7 @@ public final class AXAsyncPressToken: Sendable {
     internal func complete(with error: AXError) { state.withLock { $0 = (true, error) } }
 }
 
-public typealias AsyncPressToken = AXAsyncPressToken
-
-fileprivate func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIElement]) {
+private func appendUniqueElement(_ element: AXUIElement, to list: inout [AXUIElement]) {
     if !list.contains(where: { CFEqual($0, element) }) { list.append(element) }
 }
 
@@ -104,6 +100,25 @@ public struct AXClient: Sendable {
         let index: Int
         let size: CGSize?
         let isMinimized: Bool
+        let subrole: String?
+        let childCount: Int
+        let hasMainChrome: Bool
+
+        init(
+            index: Int,
+            size: CGSize?,
+            isMinimized: Bool,
+            subrole: String? = "AXStandardWindow",
+            childCount: Int = 2,
+            hasMainChrome: Bool = false
+        ) {
+            self.index = index
+            self.size = size
+            self.isMinimized = isMinimized
+            self.subrole = subrole
+            self.childCount = childCount
+            self.hasMainChrome = hasMainChrome
+        }
     }
 
     public init() {}
@@ -207,11 +222,40 @@ public struct AXClient: Sendable {
     }
 
     private func makeCandidates(for windows: [AXUIElement]) -> [WindowCandidate] {
-        windows.enumerated().map {
-            WindowCandidate(
-                index: $0, size: copyAXValue($1, kAXSizeAttribute, type: .cgSize, initial: .zero),
-                isMinimized: boolValue(copyAttributeWithError($1, kAXMinimizedAttribute).0) == true)
+        windows.enumerated().map { idx, win in
+            let attrs = copyMultipleWithError(
+                win,
+                attributes: [kAXMinimizedAttribute, kAXSubroleAttribute, kAXTitleAttribute]
+            ).0
+            let size = copyAXValue(win, kAXSizeAttribute, type: .cgSize, initial: CGSize.zero)
+            let isMinimized = boolValue(attrs[kAXMinimizedAttribute]) == true
+            let subrole = nonEmptyString(attrs[kAXSubroleAttribute])
+            let title = nonEmptyString(attrs[kAXTitleAttribute]) ?? ""
+            let kids = copyChildren(win)
+            let hasChrome = !kids.isEmpty
+                && (title.localizedCaseInsensitiveContains("gemini")
+                    || findSplitGroupElement(in: win) != nil)
+            return WindowCandidate(
+                index: idx, size: size, isMinimized: isMinimized,
+                subrole: subrole, childCount: kids.count, hasMainChrome: hasChrome)
         }
+    }
+
+    internal func selectBestWindowElement(
+        in windows: [AXUIElement], allowFallback: Bool = false
+    ) -> AXUIElement? {
+        guard !windows.isEmpty else { return nil }
+        let cands = makeCandidates(for: windows)
+        if let idx = Self.selectBestWindowIndex(from: cands) { return windows[idx] }
+        guard allowFallback else { return nil }
+        let fallbackIdx =
+            cands.first(where: {
+                $0.subrole != "AXUnknown" && $0.childCount > 0
+                    && ($0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false)
+            })?.index
+            ?? cands.first(where: { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false })?.index
+            ?? 0
+        return windows[fallbackIdx]
     }
 
     private func windowCandidates(for appEl: AXUIElement) -> (windows: [AXUIElement], candidates: [WindowCandidate]) {
@@ -220,8 +264,18 @@ public struct AXClient: Sendable {
     }
 
     internal static func selectBestWindowIndex(from candidates: [WindowCandidate]) -> Int? {
-        candidates.first { !$0.isMinimized && ($0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false) }?.index
-            ?? candidates.first { !$0.isMinimized }?.index
+        let nonMin = candidates.filter { !$0.isMinimized }
+        let isLarge: (WindowCandidate) -> Bool = { $0.size.map { $0.width >= 400 && $0.height >= 300 } ?? false }
+        let isRealStandard: (WindowCandidate) -> Bool = {
+            isLarge($0) && $0.subrole != "AXUnknown" && $0.childCount > 0
+        }
+        if let main = nonMin.first(where: { isRealStandard($0) && $0.hasMainChrome }) {
+            return main.index
+        }
+        if let standard = nonMin.first(where: isRealStandard) {
+            return standard.index
+        }
+        return nonMin.first(where: isLarge)?.index ?? nonMin.first?.index
     }
 
     private func hasUsableWindow(_ appEl: AXUIElement) -> Bool {
@@ -291,7 +345,9 @@ public struct AXClient: Sendable {
         return nil
     }
 
-    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3) async throws -> AXUIElement {
+    public func findMainWindow(appEl: AXUIElement, maxAttempts: Int = 3, allowUnminimize: Bool = true) async throws
+        -> AXUIElement
+    {
         var lastError: AXError = .failure
         var triedUnminimize = false
         let found: AXUIElement? = try await retryAX(maxAttempts: maxAttempts) {
@@ -299,7 +355,7 @@ public struct AXClient: Sendable {
             lastError = err
             guard err == .success, let windows = raw as? [AXUIElement], !windows.isEmpty else { return nil }
             if let bestIdx = Self.selectBestWindowIndex(from: makeCandidates(for: windows)) { return windows[bestIdx] }
-            if !triedUnminimize {
+            if allowUnminimize && !triedUnminimize {
                 triedUnminimize = true
                 unminimizePrimaryWindowIfNeeded(appEl)
                 try await Task.sleep(nanoseconds: 150_000_000)
@@ -388,43 +444,96 @@ public struct AXClient: Sendable {
 
     public func isWindowElementAlive(_ element: AXUIElement) -> Bool { readRole(element) == "AXWindow" }
 
-    public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
+    public func isWindowMinimized(_ element: AXUIElement) -> Bool {
+        boolValue(copyAttributeWithError(element, kAXMinimizedAttribute).0) == true
+    }
+
+    public struct TrailingMessageRowsSnapshot: Sendable {
+        public let totalRowCount: Int
+        public let trailingRows: [AXNode]
+        public let lastUserRowIndex: Int?
+
+        public init(totalRowCount: Int, trailingRows: [AXNode], lastUserRowIndex: Int? = nil) {
+            self.totalRowCount = totalRowCount
+            self.trailingRows = trailingRows
+            self.lastUserRowIndex = lastUserRowIndex
+        }
+    }
+
+    /// Shallow bounded check for a user-prompt `AXHeading` descendant inside a message `AXRow`.
+    private func rowContainsHeading(_ element: AXUIElement, depth: Int = 0, maxDepth: Int = 4) -> Bool {
+        if readRole(element) == "AXHeading" { return true }
+        guard depth < maxDepth else { return false }
+        for child in copyChildren(element) {
+            if rowContainsHeading(child, depth: depth + 1, maxDepth: maxDepth) { return true }
+        }
+        return false
+    }
+
+    /// Shallow-counts total `AXRow` children and returns the trailing row elements covering at least
+    /// `trailingCount` rows AND expanding dynamically backward (up to `maxExpandedCount`) when needed
+    /// to include the latest user prompt row so long multi-row replies are never silently truncated.
+    public func countAndFindTrailingMessageRowElements(
+        in messageRoot: AXUIElement, trailingCount: Int = 8, maxExpandedCount: Int = 48
+    ) -> (totalRowCount: Int, elements: [AXUIElement], lastUserRowIndex: Int?) {
         guard trailingCount > 0,
-            let rows = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
-        else { return [] }
-        var trailing: [AXUIElement] = []
-        trailing.reserveCapacity(trailingCount)
-        var nonRowSkipped = 0
-        for idx in stride(from: rows.count - 1, through: 0, by: -1) {
-            if readRole(rows[idx]) == "AXRow" {
-                trailing.append(rows[idx])
-                if trailing.count >= trailingCount { break }
-            } else {
-                nonRowSkipped += 1
-                if nonRowSkipped >= 6 && !trailing.isEmpty { break }
+            let rawChildren = findMessageRowContainerChildren(in: messageRoot, depth: 0, maxSearchDepth: 3)
+        else { return (0, [], nil) }
+        let allRows = rawChildren.filter { readRole($0) == "AXRow" }
+        guard !allRows.isEmpty else { return (0, [], nil) }
+        let cap = max(trailingCount, maxExpandedCount)
+        let scanFloor = max(0, allRows.count - cap)
+        var lastUserIdx: Int?
+        for idx in stride(from: allRows.count - 1, through: scanFloor, by: -1) {
+            if rowContainsHeading(allRows[idx]) {
+                lastUserIdx = idx
+                break
             }
         }
-        trailing.reverse()
-        return trailing
+        let defaultStart = max(0, allRows.count - trailingCount)
+        let sliceStart = lastUserIdx.map { min(defaultStart, $0) } ?? defaultStart
+        return (allRows.count, Array(allRows[sliceStart..<allRows.count]), lastUserIdx)
+    }
+
+    public func findTrailingMessageRowElements(in messageRoot: AXUIElement, trailingCount: Int = 8) -> [AXUIElement] {
+        countAndFindTrailingMessageRowElements(in: messageRoot, trailingCount: trailingCount).elements
     }
 
     public func snapshotTrailingMessageRows(in messageRoot: AXUIElement, trailingCount: Int = 4, maxDepth: Int = 8)
         -> [AXNode]
     {
-        guard trailingCount > 0, maxDepth > 0 else { return [] }
-        return findTrailingMessageRowElements(in: messageRoot, trailingCount: trailingCount).compactMap {
+        snapshotTrailingMessageRowsWithTotalCount(
+            in: messageRoot, trailingCount: trailingCount, maxDepth: maxDepth
+        ).trailingRows
+    }
+
+    public func snapshotTrailingMessageRowsWithTotalCount(
+        in messageRoot: AXUIElement, trailingCount: Int = 8, maxDepth: Int = 20
+    ) -> TrailingMessageRowsSnapshot {
+        guard trailingCount > 0, maxDepth > 0 else {
+            return TrailingMessageRowsSnapshot(totalRowCount: 0, trailingRows: [], lastUserRowIndex: nil)
+        }
+        let (total, elements, lastUserIdx) = countAndFindTrailingMessageRowElements(
+            in: messageRoot, trailingCount: trailingCount)
+        let nodes = elements.compactMap {
             buildNode($0, depth: 0, maxDepth: maxDepth, outlineRowLimit: 1, skipMessageListRows: false)
         }
+        return TrailingMessageRowsSnapshot(
+            totalRowCount: total, trailingRows: nodes, lastUserRowIndex: lastUserIdx)
     }
 
     private func findMessageRowContainerChildren(in element: AXUIElement, depth: Int, maxSearchDepth: Int)
         -> [AXUIElement]?
     {
         let role = readRole(element)
-        if role == kAXOutlineRole || role == "AXScrollBar" || Self.menuBarRoles.contains(role) { return nil }
+        if role == kAXOutlineRole || role == kAXTableRole || role == "AXRow" || role == "AXScrollBar"
+            || Self.menuBarRoles.contains(role)
+        {
+            return nil
+        }
         let rawChildren = copyChildren(element)
         guard !rawChildren.isEmpty else { return nil }
-        if firstChildIsAXRow(rawChildren) { return rawChildren }
+        if rawChildren.prefix(8).contains(where: { readRole($0) == "AXRow" }) { return rawChildren }
         guard depth < maxSearchDepth else { return nil }
         return rawChildren.lazy.compactMap {
             findMessageRowContainerChildren(in: $0, depth: depth + 1, maxSearchDepth: maxSearchDepth)
@@ -472,10 +581,29 @@ public struct AXClient: Sendable {
                 findAllElements(
                     in: anchor, maxDepth: 4, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipInAnchor
                 ) { $0.role == "AXMenu" }, into: &found)
+            // Sidebar conversation buttons (`AXOutline/.../AXCell/AXButton`) mount context menus
+            // on an ancestor container (`AXCell` / `AXRow`) inside `AXOutline`, which the window scan skips.
+            var ancestor = copyParentElement(anchor)
+            for _ in 0..<4 {
+                guard let current = ancestor else { break }
+                if readRole(current) == kAXOutlineRole { break }
+                collectUnique(copyChildren(current).filter { readRole($0) == "AXMenu" }, into: &found)
+                if !found.isEmpty { return found }
+                ancestor = copyParentElement(current)
+            }
+            if !found.isEmpty { return found }
+        } else if let outline = findFirstElement(
+            in: window, maxDepth: 6, outlineRowLimit: 1, skipMessageListRows: true,
+            matching: { $0.role == kAXOutlineRole })
+        {
+            collectUnique(
+                findAllElements(
+                    in: outline, maxDepth: 5, outlineRowLimit: 50, skipMessageListRows: true, skipRoles: skipInAnchor
+                ) { $0.role == "AXMenu" }, into: &found)
         }
         collectUnique(
             findAllElements(
-                in: window, maxDepth: 8, outlineRowLimit: 1, skipMessageListRows: true,
+                in: window, maxDepth: 12, outlineRowLimit: 1, skipMessageListRows: true,
                 skipRoles: skipInAnchor.union([kAXOutlineRole])
             ) { $0.role == "AXMenu" }, into: &found)
         for child in copyChildren(appEl) {
@@ -514,17 +642,41 @@ public struct AXClient: Sendable {
         return results
     }
 
+    public func findOpenMentionPopover(in window: AXUIElement) -> AXUIElement? {
+        if let top = copyChildren(window).first(where: {
+            let n = readShallowNode($0)
+            return n.role == "AXPopover" && n.identifier == GeminiSelectors.mentionPopoverIdentifier
+        }) { return top }
+        let skip = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar"])
+        var exact: AXUIElement?
+        var fallback: AXUIElement?
+        walkElements(
+            window, depth: 0, maxDepth: 11, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skip
+        ) { el, node in
+            guard node.role == "AXPopover" else { return true }
+            if node.identifier == GeminiSelectors.mentionPopoverIdentifier {
+                exact = el
+                return false
+            }
+            if fallback == nil, !(node.identifier ?? "").lowercased().contains("model") { fallback = el }
+            return true
+        }
+        return exact ?? fallback
+    }
+
     public func findOpenModalContainers(appEl: AXUIElement, window: AXUIElement) -> [AXUIElement] {
         var found: [AXUIElement] = []
         let isModal: (AXNode) -> Bool = {
             $0.role == "AXSheet" || $0.role == "AXDialog" || $0.subrole == "AXDialog" || $0.subrole == "AXSystemDialog"
         }
-        let skipRoles = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar"])
+        collectUnique(copyChildren(window).filter { isModal(readShallowNode($0)) }, into: &found)
+        collectUnique(copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) }, into: &found)
+        if !found.isEmpty { return found }
+        let skipRoles = Self.menuBarRoles.union([kAXOutlineRole, "AXScrollBar", "AXScrollArea"])
         collectUnique(
             findAllElements(
-                in: window, maxDepth: 5, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipRoles,
+                in: window, maxDepth: 3, outlineRowLimit: 1, skipMessageListRows: true, skipRoles: skipRoles,
                 matching: isModal), into: &found)
-        collectUnique(copyChildren(appEl).filter { !CFEqual($0, window) && isModal(readShallowNode($0)) }, into: &found)
         return found
     }
 
@@ -537,34 +689,94 @@ public struct AXClient: Sendable {
         }
     }
 
-    private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) {
+    private struct SendableCGEvent: @unchecked Sendable {
+        let event: CGEvent
+    }
+
+    private static let keyPostQueue = DispatchQueue(label: "com.gdd.ax.keypost", qos: .userInteractive)
+
+    private func makeKeyEvents(_ keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t) -> (
+        down: SendableCGEvent, up: SendableCGEvent
+    )? {
         guard pid > 0,
             let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
             let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
-        else { return }
+        else { return nil }
         keyDown.flags = flags
         keyUp.flags = flags
         keyDown.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
         keyUp.setIntegerValueField(.eventSourceUserData, value: StageDisplayConstants.gddAutomationEventMagic)
-        keyDown.postToPid(pid)
-        usleep(15_000)
-        keyUp.postToPid(pid)
+        return (SendableCGEvent(event: keyDown), SendableCGEvent(event: keyUp))
+    }
+
+    private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) {
+        guard let pair = makeKeyEvents(keyCode, flags: flags, pid: pid) else { return }
+        Self.keyPostQueue.async {
+            pair.down.event.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.015)
+            pair.up.event.postToPid(pid)
+        }
+    }
+
+    private func postKeyAsync(_ keyCode: CGKeyCode, flags: CGEventFlags = [], to pid: pid_t) async {
+        guard let pair = makeKeyEvents(keyCode, flags: flags, pid: pid) else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            Self.keyPostQueue.async {
+                pair.down.event.postToPid(pid)
+                Thread.sleep(forTimeInterval: 0.015)
+                pair.up.event.postToPid(pid)
+                cont.resume()
+            }
+        }
     }
 
     public func postEscapeToPid(_ pid: pid_t) { postKey(53, to: pid) }
 
+    public func postEscapeToPidAsync(_ pid: pid_t) async { await postKeyAsync(53, to: pid) }
+
     public func postNewChatShortcutToPid(_ pid: pid_t) { postKey(31, flags: [.maskCommand, .maskShift], to: pid) }
+
+    public func postPasteShortcutToPidAsync(_ pid: pid_t) async {
+        await postKeyAsync(9, flags: [.maskCommand], to: pid)
+    }
+
+    private func shouldSendEscapeAfterCancel(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement?,
+        alwaysSendEscapeFallback: Bool, allowEscapeFallback: Bool
+    ) -> Bool {
+        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
+        guard allowEscapeFallback else { return false }
+        return (!cancelled && alwaysSendEscapeFallback)
+            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+    }
 
     public func dismissMenuSafely(
         appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
-        alwaysSendEscapeFallback: Bool = true
+        alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
     ) {
-        let cancelled = cancelOpenMenus(appEl: appEl, window: window, anchor: anchor)
-        if alwaysSendEscapeFallback || cancelled
-            || !findOpenPopupMenus(appEl: appEl, window: window, anchor: anchor).isEmpty
+        if shouldSendEscapeAfterCancel(
+            appEl: appEl, window: window, anchor: anchor,
+            alwaysSendEscapeFallback: alwaysSendEscapeFallback, allowEscapeFallback: allowEscapeFallback)
         {
             postEscapeToPid(pid)
         }
+    }
+
+    public func dismissMenuSafelyAsync(
+        appEl: AXUIElement, window: AXUIElement, anchor: AXUIElement? = nil, pid: pid_t,
+        alwaysSendEscapeFallback: Bool = true, allowEscapeFallback: Bool = true
+    ) async {
+        if shouldSendEscapeAfterCancel(
+            appEl: appEl, window: window, anchor: anchor,
+            alwaysSendEscapeFallback: alwaysSendEscapeFallback, allowEscapeFallback: allowEscapeFallback)
+        {
+            await postEscapeToPidAsync(pid)
+        }
+    }
+
+    @discardableResult
+    public func setFocused(_ element: AXUIElement) -> AXError {
+        setAttribute(element, kAXFocusedAttribute, kCFBooleanTrue)
     }
 
     public func setValue(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
@@ -572,6 +784,31 @@ public struct AXClient: Sendable {
         if err == .success { return .ok }
         if err == .cannotComplete { return .deliveredUnverified(err) }
         throw DriverError.submissionFailed("Failed to set AXValue on Gemini input field (AXError \(err.rawValue)).")
+    }
+
+    /// Collapses the text selection to the end of `element` (`length = 0`) so subsequent
+    /// `AXSelectedText` insertions append cleanly without replacing a selected `ToolMentionSpan`.
+    @discardableResult
+    public func collapseSelectionToEnd(on element: AXUIElement) -> Bool {
+        var charCount = 0
+        if let num: NSNumber = copyAttr(element, kAXNumberOfCharactersAttribute) {
+            charCount = max(0, num.intValue)
+        } else if let val = readShallowNode(element).value {
+            charCount = val.utf16.count
+        }
+        var range = CFRange(location: charCount, length: 0)
+        guard let axRange = AXValueCreate(.cfRange, &range) else { return false }
+        return setAttribute(element, kAXSelectedTextRangeAttribute, axRange) == .success
+    }
+
+    /// Inserts text at the active caret/selection via `AXSelectedText` without overwriting existing
+    /// rich attributes such as `ToolMentionSpan` prefixes.
+    public func insertSelectedText(_ text: String, on element: AXUIElement) throws -> AXWriteDisposition {
+        let err = setAttribute(element, kAXSelectedTextAttribute, text as CFString)
+        if err == .success { return .ok }
+        if err == .cannotComplete { return .deliveredUnverified(err) }
+        throw DriverError.submissionFailed(
+            "Failed to insert AXSelectedText on Gemini input field (AXError \(err.rawValue)).")
     }
 
     internal static func cappedChildCount(forRole role: String, totalChildren: Int, outlineRowLimit: Int) -> Int {
@@ -682,6 +919,17 @@ public struct AXClient: Sendable {
         copyElementArrayAttribute(element, attribute: kAXChildrenAttribute)
     }
 
+    public func parentElement(of element: AXUIElement) -> AXUIElement? {
+        copyParentElement(element)
+    }
+
+    private func copyParentElement(_ element: AXUIElement) -> AXUIElement? {
+        guard let raw = copyAttributeWithError(element, kAXParentAttribute).0,
+            CFGetTypeID(raw) == AXUIElementGetTypeID()
+        else { return nil }
+        return (raw as! AXUIElement)
+    }
+
     private func readRole(_ element: AXUIElement) -> String { copyAttr(element, kAXRoleAttribute) ?? "" }
 
     private func nonEmptyString(_ raw: AnyObject?) -> String? { (raw as? String).flatMap { $0.isEmpty ? nil : $0 } }
@@ -702,9 +950,47 @@ public struct AXClient: Sendable {
     }
 }
 
-/// Event-driven `AXObserver` waiter bridged into Swift concurrency via `CheckedContinuation` (<50ms wakeup).
+/// Event-driven `AXObserver` waiter backed by a single lazily-started resident `CFRunLoop` thread
+/// (`com.gdd.ax-observer-shared`), avoiding per-wait OS thread creation/destruction churn (<50ms wakeup).
 public enum TurnObserver {
-    private struct RunLoopBox: @unchecked Sendable { let loop: CFRunLoop }
+    private final class SharedObserverThread: @unchecked Sendable {
+        static let shared = SharedObserverThread()
+        private static let spawnCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        static var spawnedThreadCount: Int { spawnCountLock.withLock { $0 } }
+
+        private let runLoop: CFRunLoop
+
+        private init() {
+            final class LoopBox: @unchecked Sendable { var loop: CFRunLoop? }
+            let box = LoopBox()
+            let ready = DispatchSemaphore(value: 0)
+            Self.spawnCountLock.withLock { $0 += 1 }
+            let thread = Thread {
+                let current = CFRunLoopGetCurrent()
+                var ctx = CFRunLoopSourceContext(
+                    version: 0, info: nil, retain: nil, release: nil, copyDescription: nil, equal: nil, hash: nil,
+                    schedule: nil, cancel: nil, perform: nil)
+                if let keepAlive = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx) {
+                    CFRunLoopAddSource(current, keepAlive, .defaultMode)
+                }
+                box.loop = current
+                ready.signal()
+                CFRunLoopRun()
+            }
+            thread.name = "com.gdd.ax-observer-shared"
+            thread.qualityOfService = .userInitiated
+            thread.start()
+            ready.wait()
+            self.runLoop = box.loop!
+        }
+
+        func perform(_ block: @escaping @Sendable () -> Void) {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue, block)
+            CFRunLoopWakeUp(runLoop)
+        }
+    }
+
+    internal static var sharedThreadSpawnCountForTesting: Int { SharedObserverThread.spawnedThreadCount }
 
     internal final class WaitGate: Sendable {
         private let lock = OSAllocatedUnfairLock<
@@ -731,33 +1017,101 @@ public enum TurnObserver {
         }
     }
 
-    private final class ObserverContext: Sendable {
+    private final class ObserverSession: @unchecked Sendable {
         let gate: WaitGate
-        private let stateLock = OSAllocatedUnfairLock<(runLoop: RunLoopBox?, stopped: Bool)>(initialState: (nil, false))
-        init(gate: WaitGate) { self.gate = gate }
-        var isStopped: Bool { stateLock.withLock { $0.stopped } }
+        private let cancelLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        // Accessed exclusively on `SharedObserverThread`'s single CFRunLoop thread.
+        private var tornDown = false
+        private var observer: AXObserver?
+        private var source: CFRunLoopSource?
+        private var timer: CFRunLoopTimer?
+        private var registered: [(handle: AXElementHandle, name: String)] = []
+        private var retainedPtr: UnsafeMutableRawPointer?
 
-        func registerRunLoop(_ loop: CFRunLoop) -> Bool {
-            stateLock.withLock { state in
-                guard !state.stopped else { return false }
-                state.runLoop = RunLoopBox(loop: loop)
-                return true
+        init(gate: WaitGate) { self.gate = gate }
+
+        func requestCancel() {
+            cancelLock.withLock { $0 = true }
+            gate.finish(changed: false)
+            SharedObserverThread.shared.perform { [self] in
+                teardownOnRunLoop(changed: false)
             }
         }
 
-        func clearRunLoop() { stateLock.withLock { $0.runLoop = nil } }
+        func installOnRunLoop(
+            pid: pid_t, handles: [AXElementHandle], notifications: [String], timeout: TimeInterval
+        ) {
+            guard !cancelLock.withLock({ $0 }), !tornDown, let loop = CFRunLoopGetCurrent() else {
+                gate.finish(changed: false)
+                return
+            }
+            let ptr = Unmanaged.passRetained(self).toOpaque()
+            self.retainedPtr = ptr
+            var createdObserver: AXObserver?
+            let err = AXObserverCreate(
+                pid,
+                { _, _, _, refcon in
+                    guard let refcon else { return }
+                    Unmanaged<ObserverSession>.fromOpaque(refcon).takeUnretainedValue()
+                        .teardownOnRunLoop(changed: true)
+                }, &createdObserver)
+            guard err == .success, let obs = createdObserver else {
+                teardownOnRunLoop(changed: false)
+                return
+            }
+            self.observer = obs
+            let src = AXObserverGetRunLoopSource(obs)
+            self.source = src
+            CFRunLoopAddSource(loop, src, .defaultMode)
+            registered.reserveCapacity(handles.count * notifications.count)
+            for handle in handles {
+                for name in notifications
+                where AXObserverAddNotification(obs, handle.element, name as CFString, ptr) == .success {
+                    registered.append((handle, name))
+                }
+            }
+            guard !registered.isEmpty, !cancelLock.withLock({ $0 }) else {
+                teardownOnRunLoop(changed: false)
+                return
+            }
+            let fireTime = CFAbsoluteTimeGetCurrent() + timeout
+            let tmr = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, fireTime, 0, 0, 0) { [weak self] _ in
+                self?.teardownOnRunLoop(changed: false)
+            }
+            if let tmr {
+                self.timer = tmr
+                CFRunLoopAddTimer(loop, tmr, .defaultMode)
+            } else {
+                teardownOnRunLoop(changed: false)
+            }
+        }
 
-        func resolve(changed: Bool) {
-            if changed { gate.finish(changed: true) }
-            let loopBox = stateLock.withLock { state -> RunLoopBox? in
-                state.stopped = true
-                return state.runLoop
+        func teardownOnRunLoop(changed: Bool) {
+            guard !tornDown else { return }
+            tornDown = true
+            cancelLock.withLock { $0 = true }
+            let loop = CFRunLoopGetCurrent()
+            if let tmr = timer {
+                CFRunLoopTimerInvalidate(tmr)
+                if let loop { CFRunLoopRemoveTimer(loop, tmr, .defaultMode) }
+                timer = nil
             }
-            if let loopBox {
-                CFRunLoopStop(loopBox.loop)
-                CFRunLoopWakeUp(loopBox.loop)
+            if let obs = observer {
+                for entry in registered {
+                    AXObserverRemoveNotification(obs, entry.handle.element, entry.name as CFString)
+                }
+                registered.removeAll()
+                if let src = source, let loop {
+                    CFRunLoopRemoveSource(loop, src, .defaultMode)
+                }
+                source = nil
+                observer = nil
             }
-            if !changed { gate.finish(changed: false) }
+            gate.finish(changed: changed)
+            if let ptr = retainedPtr {
+                retainedPtr = nil
+                Unmanaged<ObserverSession>.fromOpaque(ptr).release()
+            }
         }
     }
 
@@ -778,74 +1132,16 @@ public enum TurnObserver {
         let uniqueElements = elements.reduce(into: [AXUIElement]()) { appendUniqueElement($1, to: &$0) }
         let boundedTimeout = max(0.01, timeout)
         let gate = WaitGate()
-        let box = ObserverContext(gate: gate)
+        let session = ObserverSession(gate: gate)
         let handles = uniqueElements.map(AXElementHandle.init)
-        let thread = Thread {
-            runObserverLoop(pid: pid, handles: handles, notifications: notifications, timeout: boundedTimeout, box: box)
+        SharedObserverThread.shared.perform {
+            session.installOnRunLoop(
+                pid: pid, handles: handles, notifications: notifications, timeout: boundedTimeout)
         }
-        thread.name = "com.gdd.ax-observer"
-        thread.start()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { gate.install($0) }
         } onCancel: {
-            box.resolve(changed: false)
+            session.requestCancel()
         }
     }
-
-    private static func runObserverLoop(
-        pid: pid_t, handles: [AXElementHandle], notifications: [String], timeout: TimeInterval, box: ObserverContext
-    ) {
-        let retainedPtr = Unmanaged.passRetained(box).toOpaque()
-        defer { Unmanaged<ObserverContext>.fromOpaque(retainedPtr).release() }
-        withExtendedLifetime(box) {
-            var observer: AXObserver?
-            let err = AXObserverCreate(
-                pid,
-                { _, _, _, refcon in
-                    guard let refcon else { return }
-                    Unmanaged<ObserverContext>.fromOpaque(refcon).takeUnretainedValue().resolve(changed: true)
-                }, &observer)
-            guard err == .success, let observer, let loop = CFRunLoopGetCurrent() else {
-                box.gate.finish(changed: false)
-                return
-            }
-            let source = AXObserverGetRunLoopSource(observer)
-            CFRunLoopAddSource(loop, source, .defaultMode)
-            var registered: [(handle: AXElementHandle, name: String)] = []
-            registered.reserveCapacity(handles.count * notifications.count)
-            for handle in handles {
-                for name in notifications
-                where AXObserverAddNotification(observer, handle.element, name as CFString, retainedPtr) == .success {
-                    registered.append((handle, name))
-                }
-            }
-            defer {
-                box.clearRunLoop()
-                for entry in registered {
-                    AXObserverRemoveNotification(observer, entry.handle.element, entry.name as CFString)
-                }
-                CFRunLoopRemoveSource(loop, source, .defaultMode)
-                box.gate.finish(changed: false)
-            }
-            guard !registered.isEmpty else { return }
-            var observerCtx = CFRunLoopObserverContext(
-                version: 0, info: retainedPtr, retain: nil, release: nil, copyDescription: nil)
-            let entryObserver = CFRunLoopObserverCreate(
-                kCFAllocatorDefault, CFRunLoopActivity.entry.rawValue, false, 0,
-                { _, _, info in
-                    guard let info else { return }
-                    if Unmanaged<ObserverContext>.fromOpaque(info).takeUnretainedValue().isStopped,
-                        let cur = CFRunLoopGetCurrent()
-                    {
-                        CFRunLoopStop(cur)
-                    }
-                }, &observerCtx)
-            if let entryObserver { CFRunLoopAddObserver(loop, entryObserver, .defaultMode) }
-            defer { if let entryObserver { CFRunLoopRemoveObserver(loop, entryObserver, .defaultMode) } }
-            guard box.registerRunLoop(loop) else { return }
-            CFRunLoopRunInMode(.defaultMode, timeout, false)
-        }
-    }
-
-    public static func backoffDuration(attempt: Int) -> TimeInterval { 0.2 * pow(2.0, Double(max(0, min(attempt, 3)))) }
 }

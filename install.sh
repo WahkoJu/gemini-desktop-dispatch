@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="5.2.0"
+VERSION="5.6.0"
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/gemini-desktop-dispatch"
 DRY_RUN=0
 PREBUILT_ONLY=0
+UPGRADE_MODE=0
 
 for arg in "$@"; do
   case "${arg}" in
@@ -15,14 +16,18 @@ for arg in "$@"; do
     --prebuilt)
       PREBUILT_ONLY=1
       ;;
+    --upgrade)
+      UPGRADE_MODE=1
+      ;;
     -h|--help)
-      echo "Usage: ./install.sh [--check] [--prebuilt]"
+      echo "Usage: ./install.sh [--check] [--prebuilt] [--upgrade]"
       echo "  --check     Validate prerequisites without building or deploying."
       echo "  --prebuilt  Install bundled ./bin/gdd directly without invoking swift build."
+      echo "  --upgrade   Upgrade mode: complete daemon rollover even if ad-hoc TCC resets ax_trusted."
       exit 0
       ;;
     *)
-      echo "❌ 未知参数: ${arg}（仅支持 --check / --prebuilt / --help）" >&2
+      echo "❌ 未知参数: ${arg}（仅支持 --check / --prebuilt / --upgrade / --help）" >&2
       exit 1
       ;;
   esac
@@ -30,17 +35,37 @@ done
 
 echo "========================================================"
 echo "  桌面 Gemini 并行派单插件 (gemini-desktop-dispatch v${VERSION})"
-echo "  Pure macOS Swift 6 Single-Binary Plugin (./bin/gdd)"
+echo "  Apple Silicon macOS 15+ 高性能轻量原生插件 (./bin/gdd)"
 echo "========================================================"
 
-# 1. OS check (macOS only)
+# 1. OS, macOS 15+, and native Apple Silicon arm64 check
 OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
 if [[ "${OS_NAME}" != "Darwin" ]]; then
   echo ""
-  echo "❌ gemini-desktop-dispatch v${VERSION} 仅支持 macOS 14+（Gemini.app），检测到当前系统为 ${OS_NAME}。"
+  echo "❌ gemini-desktop-dispatch v${VERSION} 仅支持 macOS 15+（Apple Silicon arm64，官方 Gemini.app 系统要求），检测到当前系统为 ${OS_NAME}。" >&2
   exit 1
 fi
+
+MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 0.0)"
+MACOS_MAJOR="${MACOS_VER%%.*}"
+if [[ ! "${MACOS_MAJOR}" =~ ^[0-9]+$ ]] || [[ "${MACOS_MAJOR}" -lt 15 ]]; then
+  echo ""
+  echo "❌ gemini-desktop-dispatch v${VERSION} 要求 macOS 15+（官方 Gemini.app 最低系统版本为 15.0），检测到当前系统为 macOS ${MACOS_VER}。" >&2
+  exit 1
+fi
+
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+if [[ "${HOST_ARCH}" != "arm64" ]]; then
+  ARM64_CAP="$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)"
+  echo ""
+  if [[ "${ARM64_CAP}" == "1" ]]; then
+    echo "❌ 检测到当前终端运行在 Apple Silicon 的 Rosetta 2 (${HOST_ARCH}) 转译模式下，直接安装会编译出错误的 x86_64 守护进程。" >&2
+    echo "   请切回原生 arm64 终端，或执行原生架构命令：arch -arm64 ./install.sh" >&2
+  else
+    echo "❌ gemini-desktop-dispatch v${VERSION} 不支持 Intel (${HOST_ARCH}) 机型：官方桌面端 Gemini.app 为纯 Apple Silicon (arm64) 应用（要求 macOS 15+）。" >&2
+  fi
+  exit 1
+fi
 
 # 2. Auto-detect prebuilt release archive vs source checkout
 USE_PREBUILT=0
@@ -61,12 +86,12 @@ if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   fi
   SWIFT_VER="$(swift --version 2>&1 | head -n 1)"
   echo "✓ 环境检查通过（源码编译模式）："
-  echo "  - os:     ${OS_NAME} (${HOST_ARCH})"
+  echo "  - os:     ${OS_NAME} ${MACOS_VER} (${HOST_ARCH})"
   echo "  - swift:  $(command -v swift) (${SWIFT_VER})"
   echo "  - target: ${TARGET_DIR}"
 else
   echo "✓ 环境检查通过（预编译直装模式，免 Xcode/Swift 编译）："
-  echo "  - os:     ${OS_NAME} (${HOST_ARCH})"
+  echo "  - os:     ${OS_NAME} ${MACOS_VER} (${HOST_ARCH})"
   echo "  - binary: ${SCRIPT_DIR}/bin/gdd"
   echo "  - target: ${TARGET_DIR}"
 fi
@@ -89,7 +114,7 @@ fi
 # 3. Build or reuse prebuilt single binary
 if [[ "${USE_PREBUILT}" -eq 0 ]]; then
   echo ""
-  echo "正在编译纯原生 Swift 6 单二进制核心 (swift build -c release)..."
+  echo "正在编译高性能 macOS 原生核心 (swift build -c release)..."
   (cd "${SCRIPT_DIR}" && swift build -c release)
 
   BUILD_BIN=""
@@ -156,15 +181,16 @@ fi
 
 STAGE_MODE_ACTIVE=""
 if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1" ]]; then
-  STAGE_STATUS_JSON="$("${PROBE_BIN}" daemon stage-status --json 2>/dev/null || true)"
+  STAGE_STATUS_JSON="$("${PROBE_BIN}" stage status --json 2>/dev/null || true)"
   if [[ -n "${STAGE_STATUS_JSON}" ]] && [[ -x "/usr/bin/plutil" ]]; then
     STAGE_MODE_ACTIVE="$(printf '%s' "${STAGE_STATUS_JSON}" | /usr/bin/plutil -extract status.activeMode raw - 2>/dev/null || echo "")"
   fi
 fi
 
 # Package ONE canonical signed LSUIElement app bundle at ~/Applications/gdd.app
-# so LaunchAgent, MCP, and CLI all share a single binary (zero duplicate copies) and
-# macOS TCC Accessibility trust stays permanently bound to `com.gdd.cli` across rebuilds.
+# so LaunchAgent, MCP, and CLI all share a single binary (zero duplicate copies).
+# With a local Apple Development certificate, macOS TCC trust stays bound across rebuilds;
+# ad-hoc signatures (--sign -) change CDHash on rebuild and may require toggling TCC once.
 mkdir -p "${USER_APPS_DIR}"
 APP_STAGE="${USER_APPS_DIR}/.gdd.app.stage.$$"
 APP_PREV="${USER_APPS_DIR}/.gdd.app.prev.$$"
@@ -204,7 +230,7 @@ cat > "${APP_STAGE}/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
+  <string>15.0</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -221,14 +247,20 @@ if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
     SIGN_ID="$(printf '%s\n' "${CODESIGN_IDENTITIES}" | { grep -i "Apple Development:" || true; } | head -n 1 | awk '{print $2}')"
   fi
 fi
+SIGNED_WITH_DEV_CERT=0
 if [[ -n "${SIGN_ID}" ]] && command -v codesign >/dev/null 2>&1; then
   if codesign --force --sign "${SIGN_ID}" "${APP_STAGE}" >/dev/null 2>&1; then
+    SIGNED_WITH_DEV_CERT=1
     echo "✓ 已使用本机开发者证书稳定签名 gdd.app (identifier=com.gdd.cli)，后续重编免重授权限"
   else
     codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
   fi
 elif command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "${APP_STAGE}" >/dev/null 2>&1 || true
+fi
+if [[ "${SIGNED_WITH_DEV_CERT}" -eq 0 ]]; then
+  echo "ℹ️  未检测到本机 Apple Development 证书，已使用临时签名 (codesign --sign -) 打包 ~/Applications/gdd.app。"
+  echo "   提示：临时签名升级重编后二进制哈希会变化；若升级后 gdd doctor 显示 ax_trusted: false，请在『系统设置 → 隐私与安全性 → 辅助功能』中将 ~/Applications/gdd.app 先移除再重新添加（或关闭开关再重开）。"
 fi
 if [[ -e "${CANONICAL_APP}" || -L "${CANONICAL_APP}" ]]; then
   mv "${CANONICAL_APP}" "${APP_PREV}"
@@ -253,7 +285,13 @@ if [[ "${SCRIPT_DIR}" != "${RESOLVED_TARGET}" ]]; then
   cp -R "${SCRIPT_DIR}/assets" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/rules" "${STAGE_DIR}/"
   cp -R "${SCRIPT_DIR}/skills" "${STAGE_DIR}/"
+  if [[ -d "${SCRIPT_DIR}/.agents" ]]; then
+    cp -R "${SCRIPT_DIR}/.agents" "${STAGE_DIR}/"
+  fi
   cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/"
+  if [[ -f "${SCRIPT_DIR}/README.zh-CN.md" ]]; then
+    cp "${SCRIPT_DIR}/README.zh-CN.md" "${STAGE_DIR}/README.zh-CN.md"
+  fi
   if [[ -f "${SCRIPT_DIR}/hooks.json" ]]; then
     cp "${SCRIPT_DIR}/hooks.json" "${STAGE_DIR}/hooks.json"
   fi
@@ -324,21 +362,62 @@ echo ""
 echo "正在执行原生自检与环境初始化 (gdd doctor --self-test & gdd setup --non-interactive)..."
 "${TARGET_DIR}/bin/gdd" doctor --self-test || true
 echo ""
-if "${TARGET_DIR}/bin/gdd" setup --non-interactive; then
+SETUP_OUT=""
+if SETUP_OUT="$("${TARGET_DIR}/bin/gdd" setup --non-interactive 2>&1)"; then
+  printf '%s\n' "${SETUP_OUT}"
   echo ""
-  echo "🎉 v${VERSION} 安装与初始化自检全部通过！"
+  echo "🎉 v${VERSION} 安装与基础连通自检全部通过！"
+  if printf '%s\n' "${SETUP_OUT}" | grep -Eq '0/6 authorized'; then
+    echo "⚠️  当前已授权槽位为 0/6：首次执行槽位任务前，请打开 Gemini.app 切到『任务（Task）』模式，点击输入框下方『文件夹 → 添加新文件夹』逐个添加 ~/gemini-slots/slot-1 至 slot-6。"
+  fi
 else
+  printf '%s\n' "${SETUP_OUT}"
   echo ""
   echo "⚠️  gdd setup --non-interactive 提示未完全就绪，回退执行 gdd doctor 诊断..."
   if "${TARGET_DIR}/bin/gdd" doctor; then
     echo ""
-    echo "✓ 桌面端基础连通正常（已授权槽位可立即可用；补授权 slot-5 / slot-6 即可解锁 6 槽并发）。"
+    echo "✓ 桌面端已安装且辅助功能权限已就绪（当前 Gemini.app 未在后台运行，首次派单将自动拉起；请确认已在 Gemini.app 任务模式授权 ~/gemini-slots/slot-1..6）。"
   else
-    echo ""
-    echo "⚠️  插件已安装完成，但桌面端连通自检提示异常。"
-    echo "   请检查：① Gemini.app 是否已登录；②『系统设置 → 隐私与安全性 → 辅助功能』是否已勾选终端与 Antigravity。"
-    echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
-    exit 1
+    DOCTOR_JSON="$("${TARGET_DIR}/bin/gdd" doctor --json 2>/dev/null || true)"
+    DOC_APP_OK="false"
+    DOC_AX_OK="true"
+    if [[ -n "${DOCTOR_JSON}" && -x "/usr/bin/plutil" ]]; then
+      DOC_APP_OK="$(printf '%s' "${DOCTOR_JSON}" \
+        | /usr/bin/plutil -extract app_installed raw - 2>/dev/null || echo "false")"
+      DOC_AX_OK="$(printf '%s' "${DOCTOR_JSON}" \
+        | /usr/bin/plutil -extract ax_trusted raw - 2>/dev/null || echo "true")"
+    else
+      if printf '%s' "${DOCTOR_JSON}" | grep -Eq '"app_installed"[[:space:]]*:[[:space:]]*true'; then
+        DOC_APP_OK="true"
+      fi
+      if printf '%s' "${DOCTOR_JSON}" | grep -Eq '"ax_trusted"[[:space:]]*:[[:space:]]*false'; then
+        DOC_AX_OK="false"
+      fi
+    fi
+    UPGRADE_APP_READY=0
+    if [[ "${DOC_APP_OK}" == "true" || "${DOC_APP_OK}" == "1" ]]; then
+      if [[ "${DOC_AX_OK}" == "false" || "${DOC_AX_OK}" == "0" ]]; then
+        UPGRADE_APP_READY=1
+      fi
+    fi
+    if [[ "${UPGRADE_MODE}" -eq 1 && "${UPGRADE_APP_READY}" -eq 1 ]]; then
+      echo ""
+      UPG_MSG="应用已更新完成，如遇临时签名变化请在系统设置中重新勾选 gdd 辅助功能权限"
+      echo "⚠️  ${UPG_MSG}"
+    else
+      echo ""
+      echo "⚠️  插件已安装完成，但桌面端连通或系统权限自检未通过。"
+      echo "   请检查：① Gemini.app 是否已安装并登录；"
+      AX_TIP_A="②『系统设置 → 隐私与安全性 → 辅助功能』首要必授常驻应用"
+      AX_TIP_B="~/Applications/gdd.app（点 + 号按 Cmd+Shift+G 添加并开启；"
+      AX_TIP_C="若曾用临时签名升级重编，请先移除再重加或关开一次开关刷新 TCC）；"
+      echo "          ${AX_TIP_A} ${AX_TIP_B}${AX_TIP_C}"
+      IM_TIP_A="③ macOS 26 / 27 下若虚拟舞台光标空气墙降级为 nsevent_fallback，"
+      IM_TIP_B="请同步在『隐私与安全性 → 输入监控』中勾选 ~/Applications/gdd.app。"
+      echo "          ${IM_TIP_A}${IM_TIP_B}"
+      echo "   修复后可运行：\"${TARGET_DIR}/bin/gdd\" setup"
+      exit 1
+    fi
   fi
 fi
 
@@ -434,8 +513,12 @@ if [[ "${UNIFIED_DAEMON_RUNNING}" == "true" || "${UNIFIED_DAEMON_RUNNING}" == "1
 fi
 
 if [[ ( "${STAGE_MODE_ACTIVE}" == "virtual_stage" || "${HAD_LEGACY_STAGE_AGENT}" == "true" ) && "${DEFERRED_IN_FLIGHT_UPGRADE}" != "true" ]]; then
-  "${TARGET_DIR}/bin/gdd" daemon stage-on >/dev/null 2>&1 || true
+  "${TARGET_DIR}/bin/gdd" stage on >/dev/null 2>&1 || true
   echo "✓ 已由新版单引擎 gdd daemon 自动恢复并接管虚拟舞台服务 (virtual_stage)。"
+fi
+
+if [[ "${UPGRADE_MODE}" -eq 0 && -e "${SCRIPT_DIR}/.git" && ! -L "${SCRIPT_DIR}/.git" ]]; then
+  "${TARGET_DIR}/bin/gdd" update --set-source "${SCRIPT_DIR}" --if-unset >/dev/null 2>&1 || true
 fi
 
 echo ""

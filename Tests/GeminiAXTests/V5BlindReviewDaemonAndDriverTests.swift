@@ -243,7 +243,10 @@ struct V5BlindReviewDaemonAndDriverTests {
             toolName: "continue",
             arguments: .object(["action": .string("wait"), "job_id": .string(jobId), "wait_seconds": .int(120)])
         ))
-        _ = UnixSocketIO.writeLineFrame(waitFrame, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+        UnixSocketIO.setNonBlocking(cfd)
+        _ = await UnixSocketIO.writeLineFrameAsync(
+            waitFrame, to: cfd, deadlineNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000,
+            queue: DispatchQueue(label: "test.v5-blind-review.wait"))
         _ = Darwin.shutdown(cfd, SHUT_WR)
 
         for _ in 0..<80 {
@@ -342,6 +345,18 @@ struct V5BlindReviewDaemonAndDriverTests {
         let refusedResult = await driver.clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 0)
         #expect(refusedResult == false)
         harness.state.withLock { $0.refuseAllWindowMutations = false }
+
+        // 10B-2. Lazy re-park: after human Dock summon (`summonToMainDisplay`) and switching away
+        //        (`noteGeminiDeactivated`), window sits in `.backgroundMain` (not parked). Passive
+        //        `clampWindowForPopupMenuIfNeeded` MUST NOT yank it back onto the virtual stage!
+        _ = await manager.summonToMainDisplay(source: "dock_click")
+        await manager.noteGeminiDeactivated()
+        let mainBeforePassiveClamp = try #require(harness.readGeminiWindowFrame())
+        #expect(StageTopologyPlanner.isWindowFullyContained(mainBeforePassiveClamp, within: mainDisp.frame, inset: 0.0))
+        #expect(await driver.isWindowUnparkedOnMainWithStageEnabled() == true)
+        _ = await driver.clampWindowForPopupMenuIfNeeded(force: false, settleNanoseconds: 0)
+        let mainAfterPassiveClamp = try #require(harness.readGeminiWindowFrame())
+        #expect(StageTopologyPlanner.isWindowFullyContained(mainAfterPassiveClamp, within: mainDisp.frame, inset: 0.0))
 
         // 10C. When virtual stage is disabled (`.keepBehind`), main-screen fallback uses `visibleMainDisplayFrame`
         //      with 24px safe inset so a window hanging into the bottom Dock (`y=340, h=720 -> maxY=1060 > 1005`) is clamped!
@@ -702,7 +717,7 @@ struct V5BlindReviewDaemonAndDriverTests {
             for cfd in clientFDs {
                 let resp = try await Task.detached {
                     defer { _ = Darwin.close(cfd) }
-                    return DaemonClient.exchange(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 1_000)
+                    return await DaemonClient.exchangeAsync(pingReq, overConnectedFD: cfd, timeoutMilliseconds: 1_000)
                 }.value.get()
                 #expect(resp.ok == true)
             }

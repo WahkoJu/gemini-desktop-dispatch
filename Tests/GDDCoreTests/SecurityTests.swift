@@ -274,4 +274,200 @@ struct SecurityTests {
         // Closing JSON quote must remain intact.
         #expect(scrubbedSamples.contains(#""note":"[REDACTED]""#))
     }
+
+    @Test("v5.3.0 P0: validateOutputPath blocks app bundles, host hooks, toolchain dirs, and DB state files while allowing runs/outputs; SubprocessRunner kills entire process group")
+    func outputPathHardeningAndSubprocessProcessGroupKill() async throws {
+        let stateDir = GDDPaths.stateDirectoryURL.path
+        for forbidden in [
+            "~/Applications/gdd.app/Contents/MacOS/gdd",
+            "/Applications/Fake.app/Contents/MacOS/fake",
+            "~/.local/bin/gdd",
+            "~/.npm/malicious.js",
+            "~/.gemini/config/plugins/gemini-desktop-dispatch/hooks.json",
+            "~/.codex/hooks.json",
+            "~/.codex/config.toml",
+            "~/.cursor/mcp.json",
+            "~/Library/Application Support/Claude/claude_desktop_config.json",
+            "\(stateDir)/gdd.sqlite3",
+            "\(stateDir)/config.json",
+            "/tmp/custom.app/Contents/Info.plist",
+        ] {
+            #expect(throws: SecurityError.self) {
+                _ = try Security.validateOutputPath(forbidden)
+            }
+        }
+        #expect(throws: SecurityError.self) {
+            _ = try Security.validateOutputDirectoryPath("~/Applications/gdd.app/Contents/MacOS")
+        }
+        #expect(throws: SecurityError.self) {
+            _ = try Security.validateOutputDirectoryPath("~/.local/bin")
+        }
+
+        // Default internal run output path under <stateDir>/runs/<id>/outputs/ remains allowed.
+        let allowedRunOut = "\(stateDir)/runs/job-test-allow/outputs/job-test-allow.png"
+        let validAllowed = try Security.validateOutputPath(allowedRunOut)
+        #expect(validAllowed.hasSuffix("/runs/job-test-allow/outputs/job-test-allow.png"))
+
+        // SubprocessRunner spawns in isolated process group and kills spawned grandchild on timeout.
+        let pidFile = "/tmp/gdd-pgkill-\(UUID().uuidString.prefix(8)).pid"
+        defer { try? FileManager.default.removeItem(atPath: pidFile) }
+        let res = try await SubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "/bin/sleep 30 & echo $! > \(pidFile); wait"],
+            timeoutSeconds: 0.6
+        )
+        #expect(res.timedOut == true)
+        if let rawPid = try? String(contentsOfFile: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let grandchildPid = Int32(rawPid), grandchildPid > 0
+        {
+            var alive = true
+            for _ in 0..<25 {
+                if Darwin.kill(grandchildPid, 0) != 0 && errno == ESRCH {
+                    alive = false
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            #expect(alive == false)
+        }
+    }
+
+    @Test("v5.3.0 blind-review regressions: grandchild SIGKILL after parent exit, 256KB stdin + early cancel FD stability, 0755 parent dir preserved, extended host hooks & narrowed plugins guard")
+    func blindReviewSubprocessSandboxAndManifestRegressions() async throws {
+        // 1. Extended forbidden output targets (host hooks + cross-job run metadata), while runs/<id>/outputs/ stays allowed.
+        let stateDir = GDDPaths.stateDirectoryURL.path
+        for forbidden in [
+            "~/.gemini/settings.json",
+            "~/.claude/settings.json",
+            "~/.claude.json",
+            "~/.cursor/hooks.json",
+            "~/.codex/skills/injected.md",
+            "/tmp/project/.vscode/tasks.json",
+            "/tmp/project/.vscode/mcp.json",
+            "\(stateDir)/runs/job-other/verify.json",
+            "\(stateDir)/runs/job-other/STATUS.json",
+        ] {
+            #expect(throws: SecurityError.self) {
+                _ = try Security.validateOutputPath(forbidden)
+            }
+        }
+        #expect(VerifyGate.isProtectedManifestPath("src/plugins/auth.ts") == false)
+        #expect(VerifyGate.isProtectedManifestPath("Sources/App/Plugins/Theme.swift") == false)
+        #expect(VerifyGate.isProtectedManifestPath("Plugins/CodeGen/plugin.swift") == true)
+        #expect(VerifyGate.isProtectedManifestPath(".gemini/config/plugins/gdd/hooks.json") == true)
+
+        // 2. Existing 0755 user output directory MUST keep 0755 mode when writing output file (file itself is 0600).
+        let tmpDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("gdd-sec-perm-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        _ = Darwin.chmod(tmpDir.path, 0o755)
+        let outPath = tmpDir.appendingPathComponent("report.md").path
+        _ = try Security.writeExplicitOutput(to: outPath, content: "hello\n")
+        var dirSt = Darwin.stat()
+        #expect(Darwin.lstat(tmpDir.path, &dirSt) == 0)
+        #expect((dirSt.st_mode & 0o777) == 0o755)
+        var fileSt = Darwin.stat()
+        #expect(Darwin.lstat(outPath, &fileSt) == 0)
+        #expect((fileSt.st_mode & 0o777) == 0o600)
+
+        // 3. Parent exits immediately while grandchild holds stdout open and ignores SIGTERM -> SIGKILL reaps grandchild!
+        let gcPidFile = "/tmp/gdd-gc-term-\(UUID().uuidString.prefix(8)).pid"
+        defer { try? FileManager.default.removeItem(atPath: gcPidFile) }
+        let gcRes = try await SubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "(/bin/sh -c 'trap \"\" TERM; /bin/sleep 30') & echo $! > \(gcPidFile); exit 0"],
+            timeoutSeconds: 0.6
+        )
+        #expect(gcRes.timedOut == true)
+        if let rawPid = try? String(contentsOfFile: gcPidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let gcPid = Int32(rawPid), gcPid > 0
+        {
+            var alive = true
+            for _ in 0..<35 {
+                if Darwin.kill(gcPid, 0) != 0 && errno == ESRCH {
+                    alive = false
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            #expect(alive == false)
+        }
+
+        // 4. Non-blocking 256 KB stdin into a non-reading child times out cleanly + early cancel loop leaks zero FDs.
+        func openFDCount() -> Int {
+            (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+        }
+        let baselineFD = openFDCount()
+        let bigStdin = Data(repeating: 0x41, count: 256 * 1024)
+        let stdinTimeout = try await SubprocessRunner.run(
+            executable: "/bin/sleep",
+            arguments: ["10"],
+            stdinData: bigStdin,
+            timeoutSeconds: 0.5
+        )
+        #expect(stdinTimeout.timedOut == true)
+        for _ in 0..<8 {
+            let t = Task {
+                try await SubprocessRunner.run(
+                    executable: "/bin/sleep", arguments: ["5"], stdinData: bigStdin, timeoutSeconds: 5.0)
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+            t.cancel()
+            _ = try? await t.value
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let afterFD = openFDCount()
+        #expect(afterFD <= baselineFD + 6)
+
+        // 5. Concurrent spawn/exit stress: 24 parallel short-lived processes (empty-IO + output) never hang.
+        try await withThrowingTaskGroup(of: SubprocessResult.self) { group in
+            for i in 0..<24 {
+                group.addTask {
+                    if i % 2 == 0 {
+                        return try await SubprocessRunner.run(
+                            executable: "/usr/bin/true", arguments: [], timeoutSeconds: 4.0)
+                    }
+                    return try await SubprocessRunner.run(
+                        executable: "/bin/echo", arguments: ["ok-\(i)"], timeoutSeconds: 4.0)
+                }
+            }
+            for try await res in group {
+                #expect(res.timedOut == false)
+                #expect(res.exitCode == 0)
+            }
+        }
+
+        // 6. [v5.4 Wave B] Unified GDDPaths.atomicCopyPrivate enforces 0600, preserves 0755 parent, and rejects symlinks.
+        let copyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gdd-atomic-copy-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: copyDir) }
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+        let dstParent = copyDir.appendingPathComponent("out-0755", isDirectory: true)
+        try FileManager.default.createDirectory(at: dstParent, withIntermediateDirectories: true)
+        _ = Darwin.chmod(dstParent.path, 0o755)
+        let srcFile = copyDir.appendingPathComponent("payload.bin")
+        let payload = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        try payload.write(to: srcFile)
+        _ = Darwin.chmod(srcFile.path, 0o755)
+        let dstFile = dstParent.appendingPathComponent("copied.bin")
+        try GDDPaths.atomicCopyPrivate(from: srcFile, to: dstFile, preserveExistingParentPermissions: true)
+        #expect(try Data(contentsOf: dstFile) == payload)
+        var dstStat = Darwin.stat(), parentStat = Darwin.stat()
+        #expect(Darwin.lstat(dstFile.path, &dstStat) == 0 && (dstStat.st_mode & 0o777) == 0o600)
+        #expect(Darwin.lstat(dstParent.path, &parentStat) == 0 && (parentStat.st_mode & 0o777) == 0o755)
+
+        let symSrc = copyDir.appendingPathComponent("sym-src.bin")
+        try FileManager.default.createSymbolicLink(at: symSrc, withDestinationURL: srcFile)
+        #expect(throws: SecurityError.symlinkRejected(symSrc.path)) {
+            try GDDPaths.atomicCopyPrivate(from: symSrc, to: dstParent.appendingPathComponent("bad1.bin"))
+        }
+        let symDst = dstParent.appendingPathComponent("sym-dst.bin")
+        try FileManager.default.createSymbolicLink(at: symDst, withDestinationURL: srcFile)
+        #expect(throws: SecurityError.symlinkRejected(symDst.path)) {
+            try GDDPaths.atomicCopyPrivate(from: srcFile, to: symDst)
+        }
+    }
 }

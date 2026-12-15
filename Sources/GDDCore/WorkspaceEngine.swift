@@ -4,6 +4,7 @@ import os
 
 @_silgen_name("clonefile")
 private func posixClonefile(_ src: UnsafePointer<CChar>, _ dst: UnsafePointer<CChar>, _ flags: UInt32) -> Int32
+private let posixCloneNoFollow: UInt32 = 0x0001
 
 private func isDirectoryPath(_ path: String) -> Bool {
     var flag: ObjCBool = false
@@ -62,13 +63,12 @@ public struct VerifyOutcome: Codable, Sendable, Equatable {
 /// to isolated `.slotGit` runs, and blocks execution whenever protected build/toolchain manifests were modified.
 public enum VerifyGate {
     public static var previewBaseURL: String? {
-        let raw = ProcessInfo.processInfo.environment["GDD_PREVIEW_URL"]?.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        return (raw?.isEmpty == false) ? raw : nil
+        GDDConfigStore.load().previewURL
     }
     private static let manifestFileNames: Set<String> = [
-        "package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "build.rs",
-        "rust-toolchain", "rust-toolchain.toml",
+        "package.json", "package.swift", "cargo.toml", "makefile", "pyproject.toml", "setup.py", "setup.cfg",
+        "build.rs", "rust-toolchain", "rust-toolchain.toml", "pnpm-workspace.yaml", ".npmrc",
+        "conftest.py", "pytest.ini", "tox.ini",
     ]
     private static let fileURLAttrRegex = try! NSRegularExpression(
         pattern: #"(?:href|src|action|data)\s*=\s*['"]?\s*file://|url\(\s*['"]?\s*file://"#, options: [.caseInsensitive]
@@ -76,9 +76,17 @@ public enum VerifyGate {
     private static let htmlCommentRegex = try! NSRegularExpression(pattern: #"<!--[\s\S]*?-->"#)
     internal static func isProtectedManifestPath(_ rawPath: String) -> Bool {
         let lower = rawPath.replacingOccurrences(of: "\\", with: "/").lowercased()
-        return manifestFileNames.contains(URL(fileURLWithPath: lower).lastPathComponent) || lower == ".cargo/config"
-            || lower == ".cargo/config.toml" || lower.hasSuffix("/.cargo/config")
-            || lower.hasSuffix("/.cargo/config.toml")
+        let base = URL(fileURLWithPath: lower).lastPathComponent
+        if manifestFileNames.contains(base) { return true }
+        if base.hasPrefix("package@") && base.hasSuffix(".swift") { return true }
+        if base.hasSuffix("makefile") || base.hasSuffix(".podspec") || base.hasPrefix(".yarnrc") { return true }
+        if lower == ".cargo/config" || lower == ".cargo/config.toml"
+            || lower.hasSuffix("/.cargo/config") || lower.hasSuffix("/.cargo/config.toml")
+        {
+            return true
+        }
+        return lower.hasPrefix("plugins/") || lower.hasPrefix(".gemini/config/plugins/")
+            || lower.contains("/.gemini/config/plugins/")
     }
 
     public static func run(
@@ -321,11 +329,16 @@ public enum VerifyGate {
 }
 
 public struct ContextFileSpec: Codable, Sendable, Equatable {
-    public var path: String, startLine: Int?, endLine: Int?
-    public init(path: String, startLine: Int? = nil, endLine: Int? = nil) {
+    public var path: String
+    public var startLine: Int?
+    public var endLine: Int?
+    public var asName: String?
+
+    public init(path: String, startLine: Int? = nil, endLine: Int? = nil, asName: String? = nil) {
         self.path = path
         self.startLine = startLine
         self.endLine = endLine
+        self.asName = asName
     }
 }
 
@@ -412,9 +425,9 @@ public struct HarvestReport: Codable, Sendable, Equatable {
 public struct WorkspaceEngine: Sendable {
     public static let defaultSlotCount = 6, defaultTTLSeconds: Double = 1800, smallPackBudgetChars = 90_000
     private static let standardSlotIds: Set<String> = Set((1...defaultSlotCount).map { "slot-\($0)" })
-    private static let ignoredDirs: Set<String> = [
+    public static let ignoredDirs: Set<String> = [
         ".git", "node_modules", ".build", ".swiftpm", "dist", "build", "target", ".venv", "venv", "__pycache__",
-        ".next", "DerivedData", "Pods",
+        ".next", "DerivedData", "Pods", ".gradle",
     ]
     private static let ignoredExts: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "zip", "tar", "gz", "bin", "dylib", "so", "wasm", "mp4",
@@ -532,12 +545,15 @@ public struct WorkspaceEngine: Sendable {
         return slotStatus(authorizedFolders: authorizedFolders).filter { $0.isClaimable(at: now) }.count
     }
 
-    private func mutateSlot(_ slotId: String, _ body: (inout SlotLeaseRecord) -> Void) {
+    private func mutateSlot(
+        _ slotId: String, expectedLeaseId: String? = nil, _ body: (inout SlotLeaseRecord) -> Void
+    ) {
         try? ledger.withSlotTransaction { map in
-            if var rec = map[slotId] {
-                body(&rec)
-                map[slotId] = rec
+            guard var rec = map[slotId], expectedLeaseId == nil || rec.leaseId == expectedLeaseId else {
+                return
             }
+            body(&rec)
+            map[slotId] = rec
         }
     }
 
@@ -718,12 +734,14 @@ public struct WorkspaceEngine: Sendable {
             var usedNames = Set(stagedInputs.map { URL(fileURLWithPath: $0).lastPathComponent })
             for (idx, item) in inputFiles.enumerated() {
                 let valid = try Security.validateInputFile(item.path)
-                let baseName = URL(fileURLWithPath: valid).lastPathComponent
-                let dstName = usedNames.contains(baseName) ? "\(idx + 1)-\(baseName)" : baseName
+                let preferredName = try Self.resolveInputFileName(item, validatedPath: valid)
+                let dstName = usedNames.contains(preferredName) ? "\(idx + 1)-\(preferredName)" : preferredName
                 usedNames.insert(dstName)
                 let dst = inputsDir.appendingPathComponent(dstName)
                 try? FileManager.default.removeItem(at: dst)
-                if let rawData = try? Data(contentsOf: URL(fileURLWithPath: valid)), !rawData.prefix(4096).contains(0),
+                if Self.isBinaryFile(atPath: valid) {
+                    try Self.copyCoWSync(from: valid, to: dst.path)
+                } else if let rawData = try? Data(contentsOf: URL(fileURLWithPath: valid)),
                     let text = String(data: rawData, encoding: .utf8)
                 {
                     try GDDPaths.atomicWritePrivate(
@@ -732,7 +750,7 @@ public struct WorkspaceEngine: Sendable {
                                 Self.sliceLines(text, startLine: item.startLine, endLine: item.endLine)
                             ).utf8), to: dst)
                 } else {
-                    try FileManager.default.copyItem(atPath: valid, toPath: dst.path)
+                    try Self.copyCoWSync(from: valid, to: dst.path)
                 }
                 stagedInputs.append("inputs/\(dstName)")
             }
@@ -769,7 +787,7 @@ public struct WorkspaceEngine: Sendable {
                 in ((try? FileManager.default.contentsOfDirectory(
                     at: URL(fileURLWithPath: snapshotPath, isDirectory: true), includingPropertiesForKeys: nil)) ?? [])
             where item.lastPathComponent != "STATUS.json" && !Security.isSymlink(item.path) {
-                try await Self.copyCoW(
+                try Self.copyCoWSync(
                     from: item.path, to: reserved.slotDir.appendingPathComponent(item.lastPathComponent).path)
             }
             for sub in ["inputs", "outputs"] {
@@ -830,18 +848,71 @@ public struct WorkspaceEngine: Sendable {
         try? GDDPaths.atomicWritePrivate(Data(text.utf8), to: briefURL)
     }
 
-    private static func copyCoWSync(from src: String, to dst: String) throws {
-        if src.withCString({ sPtr in dst.withCString { dPtr in posixClonefile(sPtr, dPtr, 0) } }) != 0 {
-            try FileManager.default.copyItem(atPath: src, toPath: dst)
-        }
+    private static let binaryExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "ico", "avif",
+        "pdf", "zip", "tar", "gz", "7z", "rar", "bin", "dylib", "so", "wasm", "mp4", "mov",
+        "mp3", "wav", "m4a", "sqlite", "sqlite3", "db", "psd", "ai", "fig",
+    ]
+
+    public static func isKnownBinaryExtension(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return binaryExtensions.contains(ext)
     }
 
-    private static func copyCoW(from src: String, to dst: String) async throws {
-        if (try? copyCoWSync(from: src, to: dst)) != nil { return }
-        if (try await SubprocessRunner.run(executable: "/bin/cp", arguments: ["-cR", src, dst], timeoutSeconds: 30))
-            .exitCode != 0
+    /// Inspects only the first 4096 bytes (plus known binary extensions) so large
+    /// images or archives are never loaded into heap memory.
+    public static func isBinaryFile(atPath path: String) -> Bool {
+        if isKnownBinaryExtension(path) { return true }
+        guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 4096) else { return false }
+        return head.contains(0)
+    }
+
+    public static func validateSafeInputAlias(_ raw: String) throws -> String {
+        if raw.contains("\0") {
+            throw SecurityError.nulByteDetected("as_name")
+        }
+        if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            throw SecurityError.invalidControlCharacter("as_name")
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+            !trimmed.contains("/"),
+            !trimmed.contains("\\"),
+            trimmed != ".",
+            trimmed != "..",
+            !trimmed.hasPrefix(".")
+        else {
+            throw SecurityError.invalidPath(
+                "Unsafe file alias '\(raw)': must be a plain non-hidden filename without path separators."
+            )
+        }
+        return trimmed
+    }
+
+    internal static func resolveInputFileName(
+        _ item: ContextFileSpec, validatedPath: String, validateFallback: Bool = false
+    ) throws -> String {
+        if let rawAlias = item.asName,
+            !validateFallback || !rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
+            return try validateSafeInputAlias(rawAlias)
+        }
+        let fallback = URL(fileURLWithPath: validatedPath).lastPathComponent
+        return validateFallback ? try validateSafeInputAlias(fallback) : fallback
+    }
+
+    public static func copyCoWSync(from src: String, to dst: String) throws {
+        let cloned = src.withCString { sPtr in
+            dst.withCString { dPtr in posixClonefile(sPtr, dPtr, posixCloneNoFollow) }
+        }
+        if cloned != 0 {
             try FileManager.default.copyItem(atPath: src, toPath: dst)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: dst, isDirectory: &isDir), !isDir.boolValue {
+            _ = Darwin.chmod(dst, 0o600)
         }
     }
 
@@ -866,7 +937,7 @@ public struct WorkspaceEngine: Sendable {
 
     public func snapshotStage(slotPath: String, runId: String, stage: String) async throws -> String {
         let dest = try prepareSnapshotDest(runId: runId, subdir: stage)
-        try await Self.copyCoW(from: slotPath, to: dest.path)
+        try Self.copyCoWSync(from: slotPath, to: dest.path)
         return dest.path
     }
 
@@ -953,14 +1024,6 @@ public struct WorkspaceEngine: Sendable {
         beacon.status.map { ["done", "failed", "needs_approval", "blocked"].contains($0.lowercased()) } ?? false
     }
 
-    public func waitForBeaconEvent(slotPath: String, expectedNonce: String, maxWait: TimeInterval) async
-        -> StatusBeacon?
-    {
-        guard !Task.isCancelled else { return nil }
-        await waitForAnyBeaconEvent(slots: [(slotPath, expectedNonce)], maxWait: maxWait)
-        return Task.isCancelled ? nil : readValidBeacon(slotPath: slotPath, expectedNonce: expectedNonce)
-    }
-
     public func waitForAnyBeaconEvent(slots: [(slotPath: String, expectedNonce: String)], maxWait: TimeInterval) async {
         guard !slots.isEmpty, !Task.isCancelled,
             !slots.contains(where: {
@@ -1038,7 +1101,7 @@ public struct WorkspaceEngine: Sendable {
 
     public func harvest(
         slotPath: String, slotId: String, mode: String, sourceRepo: String?, baseCommit: String?, branch: String?,
-        runId: String, expectedNonce: String
+        runId: String, expectedNonce: String, expectedLeaseId: String? = nil
     ) async throws -> HarvestReport {
         var warnings: [String] = []
         var changedFiles: [String] = []
@@ -1124,29 +1187,40 @@ public struct WorkspaceEngine: Sendable {
                 }
                 let patchRes = try await Self.runGitAsync(cwd: ws, args: ["diff", "--binary", "\(base)..\(head)"])
                 let patchText = String(decoding: patchRes.stdout, as: UTF8.self)
-                if Security.scrubSecrets(patchText) != patchText {
-                    warnings.append(
-                        "Outbound patch 'changes.patch' appears to contain secret/credential material; please review manually before applying."
-                    )
-                }
+                let scrubbedPatchText = Security.scrubSecrets(patchText)
+                let patchHasSecrets = (scrubbedPatchText != patchText)
                 let pURL = runArtifactDir.appendingPathComponent("changes.patch")
-                try GDDPaths.atomicWritePrivate(patchRes.stdout, to: pURL)
-                patchPath = pURL.path
-                let refSpec =
-                    br.hasPrefix("gemini/slot-")
-                    ? "+refs/heads/\(br):refs/heads/\(br)" : "refs/heads/\(br):refs/heads/\(br)"
-                let fetch = try await Self.runGitAsync(
-                    cwd: URL(fileURLWithPath: srcRepo), args: ["fetch", ws.path, refSpec])
-                if fetch.exitCode != 0 {
-                    warnings.append("git fetch branch warning: \(fetch.stderrString.prefix(160))")
+                if patchHasSecrets {
+                    warnings.append(
+                        "Outbound patch 'changes.patch' contained secret/credential material; redacted patch saved and git fetch into source repo blocked for manual review."
+                    )
+                    try GDDPaths.atomicWritePrivate(Data(scrubbedPatchText.utf8), to: pURL)
+                    patchPath = pURL.path
+                    cleanMergeable = false
+                } else {
+                    try GDDPaths.atomicWritePrivate(patchRes.stdout, to: pURL)
+                    patchPath = pURL.path
+                    let refSpec =
+                        br.hasPrefix("gemini/slot-")
+                        ? "+refs/heads/\(br):refs/heads/\(br)" : "refs/heads/\(br):refs/heads/\(br)"
+                    let fetch = try await Self.runGitAsync(
+                        cwd: URL(fileURLWithPath: srcRepo), args: ["fetch", ws.path, refSpec])
+                    if fetch.exitCode != 0 {
+                        warnings.append("git fetch branch warning: \(fetch.stderrString.prefix(160))")
+                    }
+                    cleanMergeable =
+                        (try await Self.runGitAsync(
+                            cwd: URL(fileURLWithPath: srcRepo), args: ["apply", "--3way", "--check", pURL.path])
+                        ).exitCode == 0
                 }
-                cleanMergeable =
-                    (try await Self.runGitAsync(
-                        cwd: URL(fileURLWithPath: srcRepo), args: ["apply", "--3way", "--check", pURL.path])).exitCode
-                    == 0
             }
         }
-        mutateSlot(slotId) { $0.status = "harvested" }
+        mutateSlot(slotId, expectedLeaseId: expectedLeaseId) { rec in
+            guard rec.status != "idle", rec.status != "releasing",
+                rec.runId == nil || rec.runId == runId
+            else { return }
+            rec.status = "harvested"
+        }
         return HarvestReport(
             slotId: slotId, mode: mode, branch: branch, aheadCommits: aheadCommits, changedFiles: changedFiles,
             patchPath: patchPath, cleanMergeable: cleanMergeable, outputFiles: outputFiles, beacon: beacon,
@@ -1156,10 +1230,11 @@ public struct WorkspaceEngine: Sendable {
     public static func estimateContext(files: [ContextFileSpec], repoDir: String?) -> (bytes: Int, isGitRepo: Bool) {
         let fm = FileManager.default
         var total = files.reduce(0) { acc, f in
-            acc
-                + (((try? Security.validateInputFile(f.path)).flatMap {
-                    (try? fm.attributesOfItem(atPath: $0))?[.size] as? NSNumber
-                })?.intValue ?? 0)
+            guard let valid = try? Security.validateInputFile(f.path), !isBinaryFile(atPath: valid) else {
+                return acc
+            }
+            let sz = ((try? fm.attributesOfItem(atPath: valid))?[.size] as? NSNumber)?.intValue ?? 0
+            return acc + sz
         }
         var isGit = false
         if let repoDir, let valid = try? Security.validateMountFolderPath(repoDir) {
@@ -1199,7 +1274,7 @@ public struct WorkspaceEngine: Sendable {
         var used = 0
         for item in files {
             let valid = try Security.validateInputFile(item.path)
-            let name = URL(fileURLWithPath: valid).lastPathComponent
+            let name = try Self.resolveInputFileName(item, validatedPath: valid)
             let data = try Data(contentsOf: URL(fileURLWithPath: valid))
             if data.prefix(4096).contains(0) { throw SecurityError.binaryFileRejected(name) }
             let text = Security.scrubSecrets(
@@ -1324,10 +1399,10 @@ public struct WorkspaceEngine: Sendable {
             warnings.isEmpty
             ? "" : "\n\n> **Workspace Notice**: \(warnings.map(Security.scrubSecrets).joined(separator: " | "))"
         return
-            "# GDD v5.1 Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
+            "# GDD v\(Tools.version) Slot Task Brief\n\n- **Mode**: `\(mode)`\n- **Run Nonce**: `\(runNonce)`\n- **Working Directory**: `\(workDirName)`\n- **Outputs Directory**: `outputs/`\(inputsLine)\(warnLine)\n\n## Task Instructions\n\(Security.scrubSecrets(brief))\n\n## Required Completion Contract (File Bus)\n1. Write all final prose reports, HTML prototypes, or review JSON directly into `outputs/` (e.g. `outputs/REPORT.md`, `outputs/index.html`, or `outputs/REVIEW.json`). For `git` mode, apply code edits directly inside `workspace/`.\n2. **Staged Checkpointing (< 20 min / 阶段落盘契约)**: For long-running tasks, save completed milestones incrementally into `outputs/` or `workspace/` as you go, and complete staged disk writes within **20 分钟** (20 minutes) so progress is never lost near the 30-minute (30 分钟) turn timeout.\n3. As your **final step**, write `STATUS.json` in the slot root with this exact `run_nonce`:\n```json\n{\n  \"schema\": \"gdd-slot-pack/v1\",\n  \"run_nonce\": \"\(runNonce)\",\n  \"status\": \"done\",\n  \"summary\": \"Brief 1-2 sentence summary of completed work\",\n  \"outputs\": [\"outputs/...\"]\n}\n```"
     }
 
-    private static func runGitAsync(
+    internal static func runGitAsync(
         cwd: URL, args: [String], timeout: TimeInterval = 60, maxStdoutBytes: Int = 16 * 1024 * 1024
     ) async throws -> SubprocessResult {
         try await SubprocessRunner.run(

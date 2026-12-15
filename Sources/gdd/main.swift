@@ -18,40 +18,16 @@ func printUsage() {
     print(
         """
         gdd — Pure macOS Swift 6 Single-Engine Gemini Desktop Dispatch (v\(Tools.version))
-          gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop|stage-status|stage-on|stage-off|park|recall] [--json]
+          gdd [mcp] | gdd hook <event> | gdd daemon [serve|status|ping|health|stop] [--json]
           gdd stage [status|doctor|on|off|edge <auto|right|left|top|corner>|wall <on|off>|hotkey <ctrl+opt|opt|none>|park|recall] [--json]
           gdd setup [--non-interactive] [--profile balanced|power|fast] [--open-settings] [--json] | gdd profile [balanced|power|fast] [--json]
-          gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|api|profile] [--models] [--list-folders] [--json]
+          gdd dispatch --stdin-json [--no-wait] | gdd continue --stdin-json [--no-wait] | gdd inspect [summary|doctor|slots|profile] [--models] [--list-folders] [--json]
           gdd doctor [--models] [--list-folders] [--include-private-folders] [--self-test] [--json] | gdd ask "<text>" [--model M] [--level L] [--mode ask|task] [--folder P] [--repo P] [--diff D]
-          gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release] | gdd api [status]
+          gdd wait (--job-id <id> | --job-ids <a,b>) [--wait-mode all|any] [--timeout <1..1800>] [--output-file <path>] | gdd slot [status|init|release]
+          gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>] [--json]
+          gdd update [--check | --set-source <dir> [--if-unset]] [--state-dir <path>] [--json]
+          gdd version [--state-dir <path>] [--json]
         """)
-}
-
-struct ParsedCLIArgs {
-    var flags: Set<String> = [], values: [String: [String]] = [:], positional: [String] = []
-    init(_ args: [String], valued: Set<String>) throws {
-        var i = 0
-        while i < args.count {
-            let a = args[i]
-            if let eq = a.firstIndex(of: "="), a.hasPrefix("--") {
-                let k = String(a[..<eq])
-                let v = String(a[a.index(after: eq)...])
-                guard valued.contains(k) else { throw CommandParseError.invalidInput("Unknown option '\(a)'") }
-                values[k, default: []].append(v)
-            } else if valued.contains(a) {
-                guard i + 1 < args.count else { throw CommandParseError.invalidInput("Missing value for \(a)") }
-                values[a, default: []].append(args[i + 1])
-                i += 1
-            } else if a.hasPrefix("-") {
-                flags.insert(a)
-            } else {
-                positional.append(a)
-            }
-            i += 1
-        }
-    }
-
-    func last(_ key: String) -> String? { values[key]?.last }
 }
 
 func readStdinJSONObject() throws -> [String: JSONValue] {
@@ -67,9 +43,16 @@ func emitCLIError(_ msg: String, json: Bool) -> Int32 {
     return 1
 }
 
+func emitToolOutcome(_ out: ToolCallOutcome) -> Int32 {
+    print(out.payload.prettyPrintedJSONString())
+    return out.isError ? 1 : 0
+}
+
 struct DaemonBackedDoctorDriver: GeminiDriving {
     let client: DaemonClient
-    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+    func doctorWithConfig(includeModels: Bool, includeFolders: Bool) async -> (
+        report: DoctorReport, remoteConfig: JSONValue?, remoteUpdate: JSONValue?
+    ) {
         let out = await client.executeTool(
             name: "inspect",
             arguments: .object([
@@ -89,7 +72,7 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
                 : (obj["authorized_folders"]?.arrayValue ?? []).compactMap { item in
                     item["path"]?.stringValue.map { AuthorizedFolderEntry(path: $0, name: item["name"]?.stringValue) }
                 }
-            return DoctorReport(
+            let report = DoctorReport(
                 ok: obj["ok"]?.boolValue ?? false, version: obj["version"]?.stringValue ?? Tools.version,
                 appInstalled: obj["app_installed"]?.boolValue ?? false,
                 appRunning: obj["app_running"]?.boolValue ?? false, axTrusted: obj["ax_trusted"]?.boolValue ?? false,
@@ -97,10 +80,15 @@ struct DaemonBackedDoctorDriver: GeminiDriving {
                 availableModels: (obj["available_models"]?.arrayValue ?? []).compactMap(\.stringValue),
                 availableLevelsByModel: levels, authorizedFolders: folders,
                 notes: (obj["notes"]?.arrayValue ?? []).compactMap(\.stringValue))
+            return (report, obj["config"], obj["update"])
         }
         var fb = await GeminiDriver().doctor(includeModels: includeModels, includeFolders: includeFolders)
         fb.notes.append("daemon_unreachable_local_readonly_fallback")
-        return fb
+        return (fb, nil, nil)
+    }
+
+    func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport {
+        await doctorWithConfig(includeModels: includeModels, includeFolders: includeFolders).report
     }
 
     func submit(_ req: SubmitRequest) async throws -> SubmitResult {
@@ -123,9 +111,7 @@ func runStdinTool(_ toolName: String, subcommand: String, args: [String], client
         if args.contains("--no-wait") && payload["detach"] == nil && payload["no_wait"] == nil {
             payload["detach"] = .bool(true)
         }
-        let out = await client.executeTool(name: toolName, arguments: .object(payload))
-        print(out.payload.prettyPrintedJSONString())
-        return out.isError ? 1 : 0
+        return emitToolOutcome(await client.executeTool(name: toolName, arguments: .object(payload)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
@@ -135,10 +121,12 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
         if args.contains("--stdin-json") {
             payload = try readStdinJSONObject()
         } else {
-            let p = try ParsedCLIArgs(args, valued: ["--set-profile", "--slot-action", "--slot"])
-            if let bad = p.flags.subtracting(["--json", "--models", "--include-models", "--list-folders"]).first {
-                throw CommandParseError.invalidInput("Unknown option '\(bad)'")
-            }
+            let p = try CLIParser.parse(
+                args,
+                valued: ["--set-profile", "--slot-action", "--slot"],
+                allowedFlags: ["--json", "--models", "--include-models", "--list-folders"],
+                commandLabel: "`gdd inspect`"
+            )
             if p.flags.contains("--models") || p.flags.contains("--include-models") {
                 payload["include_models"] = .bool(true)
             }
@@ -154,17 +142,18 @@ func runInspect(args: [String], client: DaemonClient) async -> Int32 {
                 payload["scope"] = .string("summary")
             }
         }
-        let out = await client.executeTool(name: "inspect", arguments: .object(payload))
-        print(out.payload.prettyPrintedJSONString())
-        return out.isError ? 1 : 0
+        return emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(payload)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
 func runWait(args: [String], client: DaemonClient) async -> Int32 {
     do {
-        let p = try ParsedCLIArgs(
-            args, valued: ["--job-id", "--job-ids", "--wait-mode", "--output-file", "--wait-seconds", "--timeout"])
-        if let bad = p.flags.first { return emitCLIError("Unknown option '\(bad)' for `gdd wait`.", json: true) }
+        let p = try CLIParser.parse(
+            args,
+            valued: ["--job-id", "--job-ids", "--wait-mode", "--output-file", "--wait-seconds", "--timeout"],
+            allowedFlags: [],
+            commandLabel: "`gdd wait`"
+        )
         let ids =
             ((p.values["--job-id"] ?? [])
             + (p.values["--job-ids"] ?? []).flatMap { $0.split(separator: ",").map(String.init) }).map {
@@ -200,19 +189,47 @@ func runWait(args: [String], client: DaemonClient) async -> Int32 {
             }
         }
         defer { hb.cancel() }
-        let out = await client.executeTool(name: "continue", arguments: .object(toolArgs))
-        print(out.payload.prettyPrintedJSONString())
-        return out.isError ? 1 : 0
+        return emitToolOutcome(await client.executeTool(name: "continue", arguments: .object(toolArgs)))
     } catch { return emitCLIError(error.localizedDescription, json: true) }
 }
 
 func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
-    let incM = args.contains("--models") || args.contains("--include-models")
-    let incPriv = args.contains("--include-private-folders")
-    let listF = args.contains("--list-folders") || incPriv
-    let json = args.contains("--json")
-    let driver = DaemonBackedDoctorDriver(client: client)
-    if args.contains("--self-test") {
+    let wantJSON = args.contains("--json")
+    let parsed: ParsedCLIArgs
+    do {
+        parsed = try CLIParser.parse(
+            args,
+            valued: ["--state-dir", "--socket"],
+            allowedFlags: [
+                "--models", "--include-models", "--list-folders", "--include-private-folders",
+                "--self-test", "--json",
+            ],
+            helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd doctor`"
+        )
+    } catch {
+        return emitCLIError(error.localizedDescription, json: wantJSON)
+    }
+    if parsed.helpRequested {
+        printUsage()
+        return 0
+    }
+    guard parsed.positional.isEmpty else {
+        return emitCLIError("Unexpected argument '\(parsed.positional[0])' for `gdd doctor`.", json: wantJSON)
+    }
+    let incM = parsed.has("--models") || parsed.has("--include-models")
+    let incPriv = parsed.has("--include-private-folders")
+    let listF = parsed.has("--list-folders") || incPriv
+    let json = parsed.has("--json")
+    let customStateDir = GDDPaths.resolveStateDirURL(
+        stateDirPath: parsed.expandedPath("--state-dir"), socketPath: parsed.expandedPath("--socket"))
+    let customSocket = parsed.expandedPath("--socket")
+    let effectiveClient: DaemonClient =
+        (customStateDir != nil || customSocket != nil)
+        ? DaemonClient(stateDir: customStateDir, socketPath: customSocket, identity: client.identity)
+        : client
+    let driver = DaemonBackedDoctorDriver(client: effectiveClient)
+    if parsed.has("--self-test") {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(
             "gdd-selftest-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -264,16 +281,22 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         )
         return ok ? 0 : 1
     }
-    let r = await driver.doctor(includeModels: incM, includeFolders: listF)
+    let (r, remoteConfig, remoteUpdate) = await driver.doctorWithConfig(includeModels: incM, includeFolders: listF)
     let shown = incPriv ? r.authorizedFolders : r.authorizedFolders.filter { Security.isIsolatedSlotPath($0.path) }
+    let localSnap = GDDConfigStore.loadSnapshot(stateDir: customStateDir)
+    let effectiveConfigJSON = remoteConfig ?? localSnap.toJSON()
+    let localUpdate = UpdateChecker.cachedSnapshot(stateDir: customStateDir, currentVersion: r.version)
+    let updateJSON = remoteUpdate ?? localUpdate.toInspectJSON()
     if json {
         let mode = r.notes.contains("daemon_unreachable_local_readonly_fallback") ? "local_fallback" : "daemon"
         print(
             JSONValue.object([
                 "ok": .bool(r.ok), "version": .string(r.version), "scope": .string("doctor"),
-                "execution_mode": .string(mode), "app_installed": .bool(r.appInstalled),
+                "execution_mode": .string(mode), "update": updateJSON,
+                "app_installed": .bool(r.appInstalled),
                 "app_running": .bool(r.appRunning), "ax_trusted": .bool(r.axTrusted),
                 "focus_preserved": .bool(r.focusPreserved),
+                "config": effectiveConfigJSON,
                 "available_models": .array(r.availableModels.map(JSONValue.string)),
                 "available_levels_by_model": .object(
                     r.availableLevelsByModel.mapValues { .array($0.map(JSONValue.string)) }),
@@ -282,8 +305,16 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
                 "notes": .array(r.notes.map { .string(Security.scrubSecrets($0)) }),
             ]).prettyPrintedJSONString())
     } else {
+        let cfgSrc = effectiveConfigJSON["source"]?.stringValue ?? localSnap.source.rawValue
+        let cfgFile = effectiveConfigJSON["file"]?.stringValue ?? localSnap.fileURL.path
+        let cfgProf = effectiveConfigJSON["profile"]?.stringValue ?? localSnap.config.profile.rawValue
+        let cfgStageBackend = effectiveConfigJSON["stage"]?["backend"]?.stringValue ?? localSnap.config.stage.backend.rawValue
+        let cfgStageEdge = effectiveConfigJSON["stage"]?["edge"]?.stringValue ?? localSnap.config.stage.edge.rawValue
+        let cfgWall = (effectiveConfigJSON["stage"]?["cursor_wall"]?.boolValue ?? localSnap.config.stage.cursorWall) ? "on" : "off"
+        let cfgSidebarGC = (effectiveConfigJSON["sidebar_gc"]?["enabled"]?.boolValue ?? localSnap.config.sidebarGC.enabled) ? "on" : "off"
+        let cfgSnapshotGC = (effectiveConfigJSON["snapshot_gc"]?["enabled"]?.boolValue ?? localSnap.config.snapshotGC.enabled) ? "on" : "off"
         print(
-            "Gemini Desktop Dispatch Doctor (v\(r.version))\n  ok: \(r.ok)  app_installed: \(r.appInstalled)  app_running: \(r.appRunning)  ax_trusted: \(r.axTrusted)  focus_preserved: \(r.focusPreserved)"
+            "Gemini Desktop Dispatch Doctor (v\(r.version))\n  ok: \(r.ok)  app_installed: \(r.appInstalled)  app_running: \(r.appRunning)  ax_trusted: \(r.axTrusted)  focus_preserved: \(r.focusPreserved)\n  config(\(cfgSrc)): \(cfgFile) | profile=\(cfgProf), stage=\(cfgStageBackend)/\(cfgStageEdge), wall=\(cfgWall), sidebar_gc=\(cfgSidebarGC), snapshot_gc=\(cfgSnapshotGC)"
         )
         if incM {
             for m in r.availableModels {
@@ -292,6 +323,11 @@ func runDoctor(args: [String], client: DaemonClient) async -> Int32 {
         }
         if listF { for e in shown { print("  folder \(e.name): \(e.path)") } }
         for n in r.notes { print("  note: \(Security.scrubSecrets(n))") }
+        if updateJSON["update_available"]?.boolValue == true,
+            let latest = updateJSON["latest_version"]?.stringValue, !latest.isEmpty
+        {
+            print("  [gdd] 检测到新版本 v\(latest)（当前 v\(r.version)），运行 `gdd update` 即可自动升级。")
+        }
     }
     return r.ok ? 0 : 1
 }
@@ -308,10 +344,13 @@ enum SetupWizard {
         }
         let parsed: ParsedCLIArgs
         do {
-            parsed = try ParsedCLIArgs(args, valued: ["--profile", "--slots-root"])
-            if let bad = parsed.flags.subtracting(["--non-interactive", "-y", "--yes", "--open-settings", "--json"])
-                .first ?? parsed.positional.first
-            {
+            parsed = try CLIParser.parse(
+                args,
+                valued: ["--profile", "--slots-root"],
+                allowedFlags: ["--non-interactive", "-y", "--yes", "--open-settings", "--json"],
+                commandLabel: "`gdd setup`"
+            )
+            if let bad = parsed.positional.first {
                 return emitCLIError("Unknown option '\(bad)' for `gdd setup`.", json: json)
             }
         } catch { return emitCLIError(error.localizedDescription, json: json) }
@@ -367,7 +406,7 @@ enum SetupWizard {
         let authedSlots = slotChecks.filter(\.authed).map(\.id)
         let missingSlots = slotChecks.filter { !$0.authed }.map(\.id)
         var profileUpdated = false
-        var activeProfile = ProfileStore.load()
+        var activeProfile = GDDConfigStore.load().profile
         if reqProfile == nil && interactive {
             print(
                 "Step 4/4 — Routing Profile [balanced/power/fast] (Enter to keep '\(activeProfile.rawValue)'): ",
@@ -381,8 +420,8 @@ enum SetupWizard {
         }
         if let reqProfile {
             do {
-                try ProfileStore.save(reqProfile)
-                activeProfile = ProfileStore.load()
+                _ = try GDDConfigStore.update { $0.profile = reqProfile }
+                activeProfile = GDDConfigStore.load().profile
                 profileUpdated = true
             } catch { return emitCLIError("Failed to save routing profile: \(error.localizedDescription)", json: json) }
         }
@@ -396,7 +435,7 @@ enum SetupWizard {
                 "profile": .string(activeProfile.rawValue), "profile_updated": .bool(profileUpdated),
                 "default_concurrency": .int(activeProfile.defaultConcurrency),
                 "default_desktop_model": .string(activeProfile.defaultDesktopModel),
-                "profile_file": .string(ProfileStore.profileFileURL().path),
+                "profile_file": .string(GDDConfigStore.configFileURL().path),
                 "ledger_db": .string(GDDPaths.defaultLedgerDatabaseURL.path), "slots_initialized": .bool(slotsInitOk),
                 "slots_total": .int(slotChecks.count), "usable_slot_concurrency": .int(authedSlots.count),
                 "all_slots_authorized": .bool(!slotChecks.isEmpty && missingSlots.isEmpty),
@@ -425,6 +464,92 @@ enum SetupWizard {
     }
 }
 
+func runGC(args: [String], client: DaemonClient) async -> Int32 {
+    let wantJSON = args.contains("--json")
+    do {
+        let parsed = try SidebarGCCLIParser.parse(args: args)
+        if parsed.help {
+            print(
+                """
+                Usage: gdd gc [--dry-run] [--older-than <dur>] [--include-images] [--limit <1..200>]
+                              [--state-dir <path>] [--socket <path>] [--json]
+                  Recycles expired gdd-managed Gemini.app sidebar conversations and heavy disk snapshots.
+                  User personal chats and lightweight run deliverables (outputs/, changes.patch) are never touched.
+                  Sidebar defaults: task/ask >= 30m, ask_image >= 24h AND outside latest 15 (auto: 5m idle, 1/60s).
+                  Disk defaults: completed snapshots >= 24h, failed partial >= 72h, total cap 4 GB (auto: every 10m).
+                  Durations: e.g. 0s, 30m, 2h, 24h, 7d.
+                """)
+            return 0
+        }
+        let gcClient: DaemonClient
+        if parsed.stateDirPath != nil || parsed.socketPath != nil {
+            gcClient = DaemonClient(stateDir: parsed.resolvedStateDirURL, socketPath: parsed.socketPath)
+        } else {
+            gcClient = client
+        }
+        let out = await gcClient.gc(parsed.request)
+        if parsed.json {
+            print(out.payload.prettyPrintedJSONString())
+        } else if out.isError {
+            StderrLog.write(out.payload["error"]?.stringValue ?? "Sidebar GC failed.")
+        } else {
+            let dry = out.payload["dry_run"]?.boolValue ?? parsed.request.dryRun
+            let candCount = out.payload["candidate_count"]?.intValue ?? 0
+            let totalElig = out.payload["total_eligible"]?.intValue ?? candCount
+            let delCount = out.payload["deleted_count"]?.intValue ?? 0
+            let missCount = out.payload["already_missing_count"]?.intValue ?? 0
+            let notVisCount = out.payload["not_visible_in_sidebar_count"]?.intValue ?? 0
+            let failCount = out.payload["failed_or_yielded_count"]?.intValue ?? 0
+            let prot = out.payload["skipped_protected"]?.objectValue ?? [:]
+            let pImg = prot["protected_images"]?.intValue ?? 0
+            let pAct = prot["active"]?.intValue ?? 0
+            let pPend = prot["pending_delivery"]?.intValue ?? 0
+            let pTTL = prot["within_ttl"]?.intValue ?? 0
+            let pClean = prot["already_cleaned"]?.intValue ?? 0
+            if dry {
+                print(
+                    "GDD Sidebar GC Preview (v\(Tools.version), dry-run): "
+                        + "candidates=\(candCount)/\(totalElig) "
+                        + "| protected(images=\(pImg), active=\(pAct), pending=\(pPend), "
+                        + "within_ttl=\(pTTL), cleaned=\(pClean)) | personal_chats_untouched=true")
+                if let items = out.payload["candidates"]?.arrayValue {
+                    for item in items.prefix(20) {
+                        let cid = item["conversation_id"]?.stringValue ?? ""
+                        let cat = item["category"]?.stringValue ?? "ask"
+                        let age = item["age_seconds"]?.intValue ?? 0
+                        let title = item["title"]?.stringValue ?? ""
+                        let suffix = title.isEmpty ? "" : " (\(title))"
+                        print("  - \(cid) [\(cat), age=\(age)s]\(suffix)")
+                    }
+                    if items.count > 20 { print("  ... and \(items.count - 20) more") }
+                }
+            } else {
+                print(
+                    "GDD Sidebar GC (v\(Tools.version)): deleted=\(delCount), already_missing=\(missCount), "
+                        + "not_visible_in_sidebar=\(notVisCount), failed_or_yielded=\(failCount) "
+                        + "| candidates=\(candCount)/\(totalElig) | protected(images=\(pImg), "
+                        + "active=\(pAct), pending=\(pPend)) | personal_chats_untouched=true")
+            }
+            if let disk = out.payload["disk_snapshots"]?.objectValue {
+                let dCand = disk["candidate_count"]?.intValue ?? 0
+                let dDel = disk["deleted_count"]?.intValue ?? 0
+                let dRec = UInt64(max(0, disk["reclaimed_bytes"]?.intValue ?? 0))
+                let dRem = UInt64(max(0, disk["remaining_bytes"]?.intValue ?? 0))
+                let dAct = disk["protected_active_count"]?.intValue ?? 0
+                let label = dry ? "reclaimable" : "reclaimed"
+                let countStr = dry ? "candidates=\(dCand)" : "deleted=\(dDel)/\(dCand)"
+                print(
+                    "GDD Disk Snapshot GC: \(countStr), \(label)=\(RunSnapshotGC.formatByteCount(dRec)), "
+                        + "remaining=\(RunSnapshotGC.formatByteCount(dRem)), active_protected=\(dAct) "
+                        + "| outputs_and_patches_preserved=true")
+            }
+        }
+        return out.isError ? 1 : 0
+    } catch {
+        return emitCLIError(error.localizedDescription, json: wantJSON)
+    }
+}
+
 let command = cliArgs.first ?? "mcp"
 let subArgs = Array(cliArgs.dropFirst())
 let client = DaemonClient()
@@ -434,21 +559,23 @@ case "daemon": exit(await DaemonCommand.run(args: subArgs))
 case "stage": exit(await StageCommand.run(args: subArgs))
 case "setup": exit(await SetupWizard.run(args: subArgs, driver: DaemonBackedDoctorDriver(client: client)))
 case "profile":
-    if subArgs.contains("-h") || subArgs.contains("--help") {
+    let wantJSON = subArgs.contains("--json")
+    let parsed: ParsedCLIArgs
+    do {
+        parsed = try CLIParser.parse(
+            subArgs, valued: [], allowedFlags: ["--json"], helpTokens: ["-h", "--help"], commandLabel: "`gdd profile`")
+    } catch { exit(emitCLIError(error.localizedDescription, json: wantJSON)) }
+    if parsed.helpRequested {
         print("Usage: gdd profile [balanced|power|fast] [--json]")
         exit(0)
-    }
-    let json = subArgs.contains("--json")
-    let target = subArgs.first { !$0.hasPrefix("-") }
-    if let bad = subArgs.first(where: { $0.hasPrefix("-") && $0 != "--json" }) {
-        exit(emitCLIError("Unknown option '\(bad)'", json: json))
     }
     let out = await client.executeTool(
         name: "inspect",
         arguments: .object(
-            target.map { ["scope": .string("profile"), "set_profile": .string($0)] } ?? ["scope": .string("profile")]))
-    if json {
-        print(out.payload.prettyPrintedJSONString())
+            parsed.positional.first.map { ["scope": .string("profile"), "set_profile": .string($0)] }
+                ?? ["scope": .string("profile")]))
+    if parsed.has("--json") {
+        exit(emitToolOutcome(out))
     } else if out.isError {
         StderrLog.write(out.payload["error"]?.stringValue ?? "Profile error.")
     } else {
@@ -457,22 +584,23 @@ case "profile":
         )
     }
     exit(out.isError ? 1 : 0)
-case "dispatch", "batch": exit(await runStdinTool("dispatch", subcommand: command, args: subArgs, client: client))
-case "continue", "followup": exit(await runStdinTool("continue", subcommand: command, args: subArgs, client: client))
+case "dispatch": exit(await runStdinTool("dispatch", subcommand: command, args: subArgs, client: client))
+case "continue": exit(await runStdinTool("continue", subcommand: command, args: subArgs, client: client))
 case "inspect": exit(await runInspect(args: subArgs, client: client))
 case "doctor": exit(await runDoctor(args: subArgs, client: client))
 case "wait": exit(await runWait(args: subArgs, client: client))
+case "gc": exit(await runGC(args: subArgs, client: client))
 case "ask":
     do {
-        let p = try ParsedCLIArgs(
+        let p = try CLIParser.parse(
             subArgs,
             valued: [
                 "--model", "--level", "--mode", "--folder", "--repo", "--diff", "--output-file", "--intent",
                 "--wait-seconds",
-            ])
-        if let bad = p.flags.subtracting(["--detach", "--no-wait", "--review-gate"]).first {
-            throw CommandParseError.invalidInput("Unknown option '\(bad)' for `gdd ask`.")
-        }
+            ],
+            allowedFlags: ["--detach", "--no-wait", "--review-gate"],
+            commandLabel: "`gdd ask`"
+        )
         let prompt = p.positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { exit(emitCLIError("Missing prompt text for `gdd ask`.", json: false)) }
         var map: [String: JSONValue] = ["prompt": .string(prompt)]
@@ -487,9 +615,7 @@ case "ask":
         }
         if p.flags.contains("--detach") || p.flags.contains("--no-wait") { map["detach"] = .bool(true) }
         if p.flags.contains("--review-gate") { map["review_gate"] = .bool(true) }
-        let out = await client.executeTool(name: "dispatch", arguments: .object(map))
-        print(out.payload.prettyPrintedJSONString())
-        exit(out.isError ? 1 : 0)
+        exit(emitToolOutcome(await client.executeTool(name: "dispatch", arguments: .object(map))))
     } catch { exit(emitCLIError(error.localizedDescription, json: false)) }
 case "slot":
     var map =
@@ -500,13 +626,42 @@ case "slot":
     if !subArgs.contains("--stdin-json"), subArgs.count > 1, !subArgs[1].hasPrefix("-") {
         map["slot"] = .string(subArgs[1])
     }
-    let out = await client.executeTool(name: "inspect", arguments: .object(map))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
-case "api":
-    let out = await client.executeTool(name: "inspect", arguments: .object(["scope": .string("api")]))
-    print(out.payload.prettyPrintedJSONString())
-    exit(out.isError ? 1 : 0)
+    exit(emitToolOutcome(await client.executeTool(name: "inspect", arguments: .object(map))))
+case "update":
+    let res = await UpdateChecker.runCLI(args: subArgs)
+    if !res.stdout.isEmpty { print(res.stdout) }
+    if !res.stderr.isEmpty { StderrLog.write(res.stderr) }
+    exit(res.exitCode)
+case "version", "--version", "-v":
+    let wantJSON = subArgs.contains("--json")
+    do {
+        let p = try CLIParser.parse(
+            subArgs, valued: ["--state-dir"], allowedFlags: ["--json"], helpTokens: ["-h", "--help"],
+            commandLabel: "`gdd version`")
+        if p.helpRequested {
+            print("Usage: gdd version [--state-dir <path>] [--json]")
+            exit(0)
+        }
+        guard p.positional.isEmpty else {
+            exit(emitCLIError("Unexpected argument '\(p.positional[0])' for `gdd version`.", json: wantJSON))
+        }
+        let stDir = GDDPaths.resolveStateDirURL(stateDirPath: p.expandedPath("--state-dir"))
+        let snap = UpdateChecker.cachedSnapshot(stateDir: stDir)
+        if p.has("--json") {
+            print(
+                JSONValue.object([
+                    "ok": .bool(true), "version": .string(Tools.version), "update": snap.toInspectJSON(),
+                ]).prettyPrintedJSONString())
+        } else {
+            print("gdd v\(Tools.version)")
+            if snap.enabled, snap.updateAvailable, let latest = snap.latestVersion {
+                print("[gdd] 检测到新版本 v\(latest)（当前 v\(Tools.version)），运行 `gdd update` 即可自动升级。")
+            }
+        }
+        exit(0)
+    } catch {
+        exit(emitCLIError(error.localizedDescription, json: wantJSON))
+    }
 case "-h", "--help", "help": printUsage()
 default:
     StderrLog.write("Unknown subcommand '\(command)'.")

@@ -12,6 +12,58 @@ public struct ConversationRef: Codable, Sendable, Hashable, Equatable {
     }
 }
 
+public struct ImageGenerationOptions: Codable, Sendable, Equatable {
+    public var aspectRatio: String?
+    public var inputFiles: [String]
+
+    public init(
+        aspectRatio: String? = nil,
+        inputFiles: [String] = []
+    ) {
+        self.aspectRatio = aspectRatio
+        self.inputFiles = inputFiles
+    }
+}
+
+public struct SidebarReadySnapshot: Codable, Sendable, Equatable {
+    public var readyIds: Set<String>
+    public var selectedId: String?
+
+    public init(readyIds: Set<String> = [], selectedId: String? = nil) {
+        self.readyIds = readyIds
+        self.selectedId = selectedId
+    }
+}
+
+public struct ExtractedImageResult: Codable, Sendable, Equatable {
+    public var savedTo: String
+    public var width: Int
+    public var height: Int
+    public var byteCount: Int
+    public var sha256Prefix: String
+
+    public init(
+        savedTo: String,
+        width: Int,
+        height: Int,
+        byteCount: Int,
+        sha256Prefix: String
+    ) {
+        self.savedTo = savedTo
+        self.width = width
+        self.height = height
+        self.byteCount = byteCount
+        self.sha256Prefix = sha256Prefix
+    }
+}
+
+public enum SidebarDeletionOutcome: String, Codable, Sendable, Equatable {
+    case deleted
+    case absentFromFullSidebar = "absent_from_full_sidebar"
+    case notVisibleInSidebar = "not_visible_in_sidebar"
+    case yieldedOrFailed = "yielded_or_failed"
+}
+
 public struct SubmitRequest: Codable, Sendable, Equatable {
     public var prompt: String
     public var mode: GeminiMode
@@ -20,6 +72,19 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
     public var folder: String?
     public var conversation: ConversationRef?
     public var approvalButton: String?
+    public var imageGen: ImageGenerationOptions?
+    public var referenceImages: [String]
+    public var clearImageGenTool: Bool
+    public var connectedApp: String?
+
+    public var effectiveReferenceImages: [String] {
+        var combined: [String] = []
+        var seen: Set<String> = []
+        for path in (imageGen?.inputFiles ?? []) + referenceImages {
+            if seen.insert(path).inserted { combined.append(path) }
+        }
+        return combined
+    }
 
     public init(
         prompt: String,
@@ -28,7 +93,11 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         level: String? = "low",
         folder: String? = nil,
         conversation: ConversationRef? = nil,
-        approvalButton: String? = nil
+        approvalButton: String? = nil,
+        imageGen: ImageGenerationOptions? = nil,
+        referenceImages: [String] = [],
+        clearImageGenTool: Bool = false,
+        connectedApp: String? = nil
     ) {
         self.prompt = prompt
         self.mode = mode
@@ -37,15 +106,30 @@ public struct SubmitRequest: Codable, Sendable, Equatable {
         self.folder = folder
         self.conversation = conversation
         self.approvalButton = approvalButton
+        self.imageGen = imageGen
+        self.referenceImages = referenceImages
+        self.clearImageGenTool = clearImageGenTool
+        self.connectedApp = connectedApp
     }
 }
 
 public struct SubmitResult: Codable, Sendable, Equatable {
-    public var conversation: ConversationRef, appliedModel: String, appliedLevel: String?, appliedMode: GeminiMode,
-        appliedFolder: String?, note: String?
+    public var conversation: ConversationRef
+    public var appliedModel: String
+    public var appliedLevel: String?
+    public var appliedMode: GeminiMode
+    public var appliedFolder: String?
+    public var note: String?
+    public var beforeImageCardCount: Int?
+
     public init(
-        conversation: ConversationRef, appliedModel: String, appliedLevel: String? = nil,
-        appliedMode: GeminiMode = .ask, appliedFolder: String? = nil, note: String? = nil
+        conversation: ConversationRef,
+        appliedModel: String,
+        appliedLevel: String? = nil,
+        appliedMode: GeminiMode = .ask,
+        appliedFolder: String? = nil,
+        note: String? = nil,
+        beforeImageCardCount: Int? = nil
     ) {
         self.conversation = conversation
         self.appliedModel = appliedModel
@@ -53,11 +137,14 @@ public struct SubmitResult: Codable, Sendable, Equatable {
         self.appliedMode = appliedMode
         self.appliedFolder = appliedFolder
         self.note = note
+        self.beforeImageCardCount = beforeImageCardCount
     }
 }
 
 public struct AuthorizedFolderEntry: Codable, Sendable, Hashable, Equatable {
-    public var path, name: String
+    public var path: String
+    public var name: String
+
     public init(path: String, name: String? = nil) {
         self.path = path
         self.name = name ?? URL(fileURLWithPath: path).lastPathComponent
@@ -67,7 +154,7 @@ public struct AuthorizedFolderEntry: Codable, Sendable, Hashable, Equatable {
 public enum TurnState: Codable, Sendable, Equatable {
     case running(elapsed: TimeInterval)
     case needsApproval(prompt: String, buttons: [String])
-    case done(markdown: String, steps: [String])
+    case done(markdown: String, steps: [String], imageCardCount: Int = 0)
     case failed(reason: String)
 }
 
@@ -76,7 +163,7 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public var availableModels: [String], availableLevelsByModel: [String: [String]],
         authorizedFolders: [AuthorizedFolderEntry], notes: [String]
     public init(
-        ok: Bool, version: String = "5.2.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
+        ok: Bool, version: String = "5.6.0", appInstalled: Bool, appRunning: Bool, axTrusted: Bool,
         focusPreserved: Bool = true, availableModels: [String] = [], availableLevelsByModel: [String: [String]] = [:],
         authorizedFolders: [AuthorizedFolderEntry] = [], notes: [String] = []
     ) {
@@ -93,7 +180,11 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     }
 }
 
-public enum DriverError: Error, LocalizedError, Sendable, Equatable {
+public protocol RetryableImageExtractError: Error {
+    var isRetryableImageExtract: Bool { get }
+}
+
+public enum DriverError: Error, LocalizedError, RetryableImageExtractError, Sendable, Equatable {
     case notImplemented(String)
     case unavailable(String)
     case submissionFailed(String)
@@ -101,7 +192,15 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
     case unauthorizedFolder(String)
     case conversationNotFound(String)
     case emptyResponse(String)
+    case connectedAppUnavailable(String)
     public var isRecoverableTransient: Bool { if case .transientWindowLost = self { true } else { false } }
+    public var isRetryableImageExtract: Bool {
+        guard case .submissionFailed(let message) = self else { return false }
+        let lower = message.lowercased()
+        return lower.contains("clipboard did not receive image data after copy action")
+            || lower.contains("copy image menu item not found")
+            || lower.contains("smaller than minimum short edge")
+    }
     public var errorCode: String {
         switch self {
         case .notImplemented: "NOT_IMPLEMENTED"
@@ -111,12 +210,14 @@ public enum DriverError: Error, LocalizedError, Sendable, Equatable {
         case .unauthorizedFolder: "FOLDER_NOT_AUTHORIZED"
         case .conversationNotFound: "CONVERSATION_NOT_FOUND"
         case .emptyResponse: "EMPTY_RESPONSE"
+        case .connectedAppUnavailable: "CONNECTED_APP_UNAVAILABLE"
         }
     }
     public var errorDescription: String? {
         switch self {
         case .notImplemented(let m), .unavailable(let m), .submissionFailed(let m), .transientWindowLost(let m),
-            .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m):
+            .unauthorizedFolder(let m), .conversationNotFound(let m), .emptyResponse(let m),
+            .connectedAppUnavailable(let m):
             m
         }
     }
@@ -145,30 +246,56 @@ public enum UnreadSidebarInspector {
 
 public protocol GeminiDriving: Sendable {
     func doctor(includeModels: Bool, includeFolders: Bool) async -> DoctorReport
+    func readAuthorizedFolders() async -> [AuthorizedFolderEntry]
     func submit(_ req: SubmitRequest) async throws -> SubmitResult
     func read(_ conv: ConversationRef) async throws -> TurnState
     func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>) async throws
         -> ConversationRef?
     func waitForTurnSignal(_ conv: ConversationRef, maxWait: TimeInterval) async
+    func withBatchFocusScope<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T
     func currentAttachedFolderHint() async -> String?
     func isUserActivelyUsingGeminiForeground() async -> Bool
     func isGeminiWindowFrontmost() async -> Bool
     func hasRecallHold() async -> Bool
     func shouldDeferBackgroundSidebarCleanup() async -> Bool
+    func systemHIDIdleSeconds() async -> Double?
+    func isWindowUnparkedOnMainWithStageEnabled() async -> Bool
     func recallWindowToMainDisplay(reason: String) async
     func releaseRecallHold(reason: String?) async
     func parkWindowOnStageIfEnabled() async
     func rescueWindowIfOffscreen() async
     func readSidebarConversationDescription(_ convId: String) async -> String?
-    func pressSidebarConversation(_ convId: String) async -> Bool
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool
-    func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async -> Bool
+    func listUnreadSidebarConversationIds() async -> [String]
+    func markSidebarConversationAsRead(_ convId: String) async -> Bool
+    func markSidebarConversationAsRead(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> Bool
     func deleteManagedConversation(_ convId: String) async -> Bool
+    func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome
+    func deleteManagedConversationDetailed(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome
+    func deleteManagedConversationDetailed(
+        _ convId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome
+    func extractLatestImage(
+        _ conv: ConversationRef,
+        beforeCardCount: Int,
+        outputPath: String,
+        minShortEdge: Int
+    ) async throws -> ExtractedImageResult
+    func listReadySidebarConversationIds() async throws -> Set<String>
+    func readSidebarReadySnapshot() async -> SidebarReadySnapshot
+    func prepareForClipboardOperation() async throws
 }
 
 extension GeminiDriving {
     public func doctor(includeModels: Bool) async -> DoctorReport {
         await doctor(includeModels: includeModels, includeFolders: false)
+    }
+
+    public func readAuthorizedFolders() async -> [AuthorizedFolderEntry] {
+        await doctor(includeModels: false, includeFolders: true).authorizedFolders
     }
 
     public func resolvePendingConversation(_ conv: ConversationRef, knownExistingConversationIds: Set<String>)
@@ -194,6 +321,10 @@ extension GeminiDriving {
 
     public func shouldDeferBackgroundSidebarCleanup() async -> Bool { false }
 
+    public func systemHIDIdleSeconds() async -> Double? { nil }
+
+    public func isWindowUnparkedOnMainWithStageEnabled() async -> Bool { false }
+
     public func recallWindowToMainDisplay(reason: String) async {}
 
     public func releaseRecallHold(reason: String?) async {}
@@ -204,15 +335,56 @@ extension GeminiDriving {
 
     public func readSidebarConversationDescription(_ convId: String) async -> String? { nil }
 
-    public func pressSidebarConversation(_ convId: String) async -> Bool { false }
+    public func listUnreadSidebarConversationIds() async -> [String] { [] }
 
-    public func pressBounceAwayForUnreadClear(excluding targetConvId: String) async -> Bool { false }
+    public func markSidebarConversationAsRead(_ convId: String) async -> Bool { false }
 
-    public func pressBounceAwayForUnreadClear(excluding targetConvId: String, allowedManagedConvIds: Set<String>) async
-        -> Bool
-    { await pressBounceAwayForUnreadClear(excluding: targetConvId) }
+    public func markSidebarConversationAsRead(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> Bool {
+        if let shouldAbort, await shouldAbort() { return false }
+        return await markSidebarConversationAsRead(convId)
+    }
 
     public func deleteManagedConversation(_ convId: String) async -> Bool { false }
+
+    public func deleteManagedConversationDetailed(_ convId: String) async -> SidebarDeletionOutcome {
+        await deleteManagedConversation(convId) ? .deleted : .yieldedOrFailed
+    }
+
+    public func deleteManagedConversationDetailed(
+        _ convId: String, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome {
+        if let shouldAbort, await shouldAbort() { return .yieldedOrFailed }
+        return await deleteManagedConversationDetailed(convId)
+    }
+
+    public func deleteManagedConversationDetailed(
+        _ convId: String, rowLimit: Int?, shouldAbort: (@Sendable () async -> Bool)?
+    ) async -> SidebarDeletionOutcome {
+        _ = rowLimit
+        return await deleteManagedConversationDetailed(convId, shouldAbort: shouldAbort)
+    }
+
+    public func extractLatestImage(
+        _ conv: ConversationRef,
+        beforeCardCount: Int,
+        outputPath: String,
+        minShortEdge: Int
+    ) async throws -> ExtractedImageResult {
+        throw DriverError.notImplemented("Image extraction is not supported by this driver.")
+    }
+
+    public func listReadySidebarConversationIds() async throws -> Set<String> {
+        []
+    }
+
+    public func readSidebarReadySnapshot() async -> SidebarReadySnapshot {
+        let ready = (try? await listReadySidebarConversationIds()) ?? []
+        return SidebarReadySnapshot(readyIds: ready, selectedId: nil)
+    }
+
+    public func prepareForClipboardOperation() async throws {}
 }
 
 public enum FailureReasonSanitizer {

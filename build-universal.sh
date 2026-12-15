@@ -10,7 +10,7 @@ HOST_ONLY=0
 if [[ -z "${VERSION}" && -f "${SCRIPT_DIR}/plugin.json" ]]; then
   VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/plugin.json" | head -n 1)"
 fi
-VERSION="${VERSION:-5.2.0}"
+VERSION="${VERSION:-5.6.0}"
 
 for arg in "$@"; do
   case "${arg}" in
@@ -24,9 +24,12 @@ for arg in "$@"; do
       cat <<'EOF'
 Usage: ./build-universal.sh [--check] [--host-only]
 
-Build a macOS Universal Binary (arm64 + x86_64) GitHub Release archive and SHA-256
-checksum for gemini-desktop-dispatch (gdd). Falls back cleanly to a host-arch build
-with lipo diagnostics if the local SDK lacks cross-architecture support.
+Build a macOS Release archive and SHA-256 checksum for gemini-desktop-dispatch (gdd).
+Note: Universal Binary (arm64 + x86_64) compilation applies ONLY to the gdd CLI/daemon
+binary itself so Rosetta 2 (x86_64) host clients on Apple Silicon Macs can invoke
+`gdd mcp` / `gdd hook` seamlessly. The controlled desktop app `Gemini.app` requires
+Apple Silicon (`arm64`) + `macOS 15+` (Intel Macs and macOS 14 are NOT supported).
+Falls back cleanly to a host-arch build with lipo diagnostics if cross-arch SDK is unavailable.
 
 Options:
   --check      Validate toolchain and print planned outputs without building.
@@ -43,7 +46,9 @@ EOF
 done
 
 echo "========================================================"
-echo "  gdd Universal Mac Release Packager (v${VERSION})"
+echo "  gdd Release Packager (v${VERSION} · Apple Silicon macOS 15+)"
+echo "  Note: Universal gdd binary is for Rosetta 2 hosts on Apple Silicon only;"
+echo "        target Gemini.app requires Apple Silicon arm64 + macOS 15+ (no Intel Mac)."
 echo "========================================================"
 
 OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
@@ -190,6 +195,9 @@ cp "${BUILD_BIN}" "${BUNDLE_DIR}/bin/gdd"
 chmod +x "${BUNDLE_DIR}/bin/gdd"
 
 cp "${SCRIPT_DIR}/plugin.json" "${SCRIPT_DIR}/mcp_config.json" "${SCRIPT_DIR}/hooks.json" "${SCRIPT_DIR}/README.md" "${BUNDLE_DIR}/"
+if [[ -f "${SCRIPT_DIR}/README.zh-CN.md" ]]; then
+  cp "${SCRIPT_DIR}/README.zh-CN.md" "${BUNDLE_DIR}/README.zh-CN.md"
+fi
 if [[ -f "${SCRIPT_DIR}/LICENSE" ]]; then
   cp "${SCRIPT_DIR}/LICENSE" "${BUNDLE_DIR}/"
 fi

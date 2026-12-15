@@ -75,15 +75,13 @@ struct LedgerAndHookTests {
         #expect(ledger2.isTierCoolingDown("neon") == true)
         #expect(ledger2.isTierCoolingDown("carbon") == false)
 
-        // Backward-compatible decoding of legacy pre-v5.1 RunRecord JSON (explicit `isTemporary: false`,
-        // explicit `isTemporary: true`, and minimal JSON omitting `isTemporary` / `keepHistory`).
+        // Backward-compatible decoding of legacy pre-v5.4 RunRecord JSON (carrying legacy `isTemporary` /
+        // `keepHistory` keys, and minimal JSON omitting them).
         let legacyRunJSON = #"""
         {"runId":"legacy-job-1","conversationId":"conv-old","mode":"task","strategy":"slot_pack","model":"carbon","status":"done","stage":"primary","reworkCount":0,"maxRework":1,"reviewGate":false,"detach":false,"keepHistory":true,"isTemporary":false,"runNonce":"nonce-old","approvalButtons":[],"steps":[],"createdAt":1700000000,"updatedAt":1700000010,"elapsedSeconds":10}
         """#
         let decodedLegacy = try JSONDecoder().decode(RunRecord.self, from: Data(legacyRunJSON.utf8))
         #expect(decodedLegacy.runId == "legacy-job-1")
-        #expect(decodedLegacy.isTemporary == false)
-        #expect(decodedLegacy.keepHistory == true)
         #expect(decodedLegacy.deliveryState == .pendingDelivery)
         #expect(decodedLegacy.queuedSpecJSON == nil)
         #expect(decodedLegacy.autoResumeCount == 0)
@@ -97,16 +95,12 @@ struct LedgerAndHookTests {
         let decodedLegacyTemp = try JSONDecoder().decode(RunRecord.self, from: Data(legacyTempJSON.utf8))
         #expect(decodedLegacyTemp.runId == "legacy-temp-1")
         #expect(decodedLegacyTemp.strategy == .ask)
-        #expect(decodedLegacyTemp.isTemporary == true)
-        #expect(decodedLegacyTemp.keepHistory == false)
 
         let v51MinimalJSON = #"""
         {"runId":"v51-job-1","conversationId":"c_persist_1","mode":"ask","strategy":"ask","model":"carbon","status":"done"}
         """#
         let decodedV51 = try JSONDecoder().decode(RunRecord.self, from: Data(v51MinimalJSON.utf8))
         #expect(decodedV51.runId == "v51-job-1")
-        #expect(decodedV51.isTemporary == false)
-        #expect(decodedV51.keepHistory == true)
 
         // FIFO queued runs ordering & queuedRuns summary counter.
         for idx in 1...3 {
@@ -188,7 +182,7 @@ struct LedgerAndHookTests {
         #expect(balancedOut["injectSteps"] == nil)
 
         // 2b. Under `power` profile, non-@g composite heavy prompts trigger proactive escalation while short lookups stay silent.
-        try ProfileStore.save(.power, stateDir: dir)
+        _ = try GDDConfigStore.update(stateDir: dir) { $0.profile = .power }
         let heavyPowerReq = Data(#"{"hookEventName":"PreInvocation","conversationId":"c-heavy","invocationNum":0,"lastUserInput":"帮我整体优化一下全局规则，先出一个方案分析一下怎么提速。"}"#.utf8)
         let heavyOut = try JSONDecoder().decode(JSONValue.self, from: HookEngine.handleEvent(eventName: "PreInvocation", stdinData: heavyPowerReq, stateDir: dir, slotsRoot: slots))
         let heavyMsg = heavyOut["injectSteps"]?.arrayValue?.first?["systemMessage"]?["systemMessage"]?.stringValue ?? ""
@@ -516,9 +510,53 @@ struct LedgerAndHookTests {
         #expect(saved.queuedSpecJSON?.contains("sk-proj-1234567890") == false)
         #expect(saved.queuedSpecJSON?.contains("[REDACTED]") == true)
 
-        // First upsertRun triggers lazy pruneExpiredUnlocked -> stale orphan dir removed, live run dir preserved!
+        // upsertRun stays pure O(1) without touching disk inside the DB mutex lock.
+        #expect(FileManager.default.fileExists(atPath: staleRunDir.path))
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path))
+
+        // Uncleaned managed sidebar conversation older than 7d retains its whitelist identity (up to 30d),
+        // while cleaned >7d runs and orphan >7d directories are pruned by periodic out-of-lock cleanup.
+        let tenDaysAgoEpoch = Date().timeIntervalSince1970 - (10 * 86_400)
+        try ledger.upsertRun(RunRecord(
+            runId: "job-uncleaned-deep-sidebar",
+            conversationId: "c_deep_uncleaned_1",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgoEpoch,
+            updatedAt: tenDaysAgoEpoch,
+            sidebarCleanedAt: nil
+        ))
+        try ledger.upsertRun(RunRecord(
+            runId: "job-cleaned-old-sidebar",
+            conversationId: "c_old_cleaned_1",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgoEpoch,
+            updatedAt: tenDaysAgoEpoch,
+            sidebarCleanedAt: tenDaysAgoEpoch + 60
+        ))
+        _ = ledger.pruneExpiredRunDirectories(runsRoot: runsDir)
         #expect(!FileManager.default.fileExists(atPath: staleRunDir.path))
         #expect(FileManager.default.fileExists(atPath: liveRunDir.path))
+        #expect(ledger.getRun("job-uncleaned-deep-sidebar") != nil)
+        #expect(ledger.getRun("job-cleaned-old-sidebar") == nil)
+
+        // Indexed column-only known conversation query & active image query scale beyond 100 rows.
+        for i in 0..<110 {
+            try ledger.upsertRun(RunRecord(
+                runId: "job-scale-\(i)",
+                conversationId: "c_scale_\(i)",
+                strategy: i == 0 ? .askImage : .ask,
+                status: i == 0 ? .running : .done,
+                deliveryState: i == 0 ? .running : .delivered
+            ))
+        }
+        let allKnown = ledger.allKnownManagedConversationIds()
+        #expect(allKnown.count >= 111)
+        #expect(allKnown.contains("c_scale_0"))
+        #expect(allKnown.contains("c_scale_109"))
+        let activeImages = ledger.listActiveRuns(strategy: .askImage)
+        #expect(activeImages.map(\.runId) == ["job-scale-0"])
     }
 
     @Test("LedgerStore scrubs title/steps/verifyJSON/reviewJSON/harvestJSON, enforces 0700/0600 on existing DB & WAL sidecars, and deletes removed slot keys")
@@ -613,74 +651,22 @@ struct LedgerAndHookTests {
         #expect(verifier.loadAllSlots().map(\.slotId) == ["slot-1"])
     }
 
-    @Test("P2-3: HookStateStore.withExclusiveLock and mutate explicitly reject lock or state file symlinks without unlocked fallback")
-    func hookStateStoreRejectsLockAndStateSymlinksWithoutUnlockedFallback() throws {
-        let root = try makeTempDir("gdd-p2-3-symlink")
+    @Test("v5.4 Wave A: LedgerStore rejects symlinked DB/stateDir without touching target files")
+    func ledgerRejectsSymlinksAndProtectsVictimFiles() throws {
+        let root = try makeTempDir("gdd-v54-sym-guard")
         defer { try? FileManager.default.removeItem(at: root) }
         let stateDir = root.appendingPathComponent("state", isDirectory: true)
         try GDDPaths.ensurePrivateDirectory(stateDir)
-        let victimFile = root.appendingPathComponent("victim.json")
+        let victimFile = root.appendingPathComponent("victim.sqlite3")
         try "untouched-victim".write(to: victimFile, atomically: true, encoding: .utf8)
 
-        let lockURL = GDDPaths.hookStateLockFileURL(stateDir: stateDir)
-        let stateURL = GDDPaths.hookStateFileURL(stateDir: stateDir)
-
-        // 1. Symlink at `.hook_state.lock` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` refuses write.
-        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
-        try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: victimFile)
-        var lockBodyExecuted = false
-        #expect(throws: SecurityError.symlinkRejected(lockURL.path)) {
-            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
-                lockBodyExecuted = true
-            }
+        let dbURL = stateDir.appendingPathComponent("gdd.sqlite3")
+        try FileManager.default.createSymbolicLink(at: dbURL, withDestinationURL: victimFile)
+        #expect(throws: SecurityError.symlinkRejected(dbURL.path)) {
+            _ = try LedgerStore.persistent(stateDir: stateDir)
         }
-        #expect(lockBodyExecuted == false)
-        let lockDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
-        #expect(lockDiag.contains("HookStateStore rejected write"))
-        #expect(lockDiag.contains(lockURL.path))
-
-        var mutateOnLockSymlinkRan = false
-        HookStateStore.mutate(stateDir: stateDir) { payload in
-            mutateOnLockSymlinkRan = true
-            payload.stickySessions["s1"] = SessionStickyRecord(conversationId: "s1", stickyActive: true, updatedAt: 100)
-        }
-        #expect(mutateOnLockSymlinkRan == false)
-        #expect(!FileManager.default.fileExists(atPath: stateURL.path))
+        #expect(LedgerStore.openForHookWrite(stateDir: stateDir) == nil)
         #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
-        try FileManager.default.removeItem(at: lockURL)
-
-        // 2. Symlink at `hook_state.json` -> `withExclusiveLock` throws `.symlinkRejected`, logs diagnostic, and `mutate` preserves symlink & victim.
-        HookStateStore.lastDiagnosticBox.withLock { $0 = nil }
-        try FileManager.default.createSymbolicLink(at: stateURL, withDestinationURL: victimFile)
-        var stateBodyExecuted = false
-        #expect(throws: SecurityError.symlinkRejected(stateURL.path)) {
-            try HookStateStore.withExclusiveLock(stateDir: stateDir) {
-                stateBodyExecuted = true
-            }
-        }
-        #expect(stateBodyExecuted == false)
-        let stateDiag = HookStateStore.lastDiagnosticBox.withLock { $0 } ?? ""
-        #expect(stateDiag.contains("HookStateStore rejected write"))
-        #expect(stateDiag.contains(stateURL.path))
-
-        var mutateOnStateSymlinkRan = false
-        HookStateStore.mutate(stateDir: stateDir) { payload in
-            mutateOnStateSymlinkRan = true
-            payload.stickySessions["s2"] = SessionStickyRecord(conversationId: "s2", stickyActive: true, updatedAt: 200)
-        }
-        #expect(mutateOnStateSymlinkRan == false)
-        #expect(Security.isSymlink(stateURL.path) == true)
-        #expect(try String(contentsOf: victimFile, encoding: .utf8) == "untouched-victim")
-        #expect(HookStateStore.load(stateDir: stateDir).stickySessions.isEmpty)
-
-        // 3. Remove symlink -> legitimate protected write succeeds with 0600 regular file.
-        try FileManager.default.removeItem(at: stateURL)
-        let now = Date().timeIntervalSince1970
-        HookStateStore.mutate(stateDir: stateDir, now: now) { payload in
-            payload.stickySessions["s-clean"] = SessionStickyRecord(conversationId: "s-clean", stickyActive: true, updatedAt: now)
-        }
-        #expect(Security.isSymlink(stateURL.path) == false)
-        #expect(HookStateStore.load(stateDir: stateDir).stickySessions["s-clean"]?.stickyActive == true)
     }
 
     @Test("Pack 1 HookEngine & LedgerStore: empty/default convId Stop fail-open, UserPromptSubmit conversationId fallback, multi-window turnIntent refresh, Codex multi-candidate Stop barrier, and persistence scrubbing")
@@ -790,8 +776,134 @@ struct LedgerAndHookTests {
         let realSub = dir.appendingPathComponent("real-sub", isDirectory: true)
         try FileManager.default.createDirectory(at: realSub, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: symStateDir, withDestinationURL: realSub)
-        #expect(throws: SecurityError.symlinkRejected(symStateDir.standardizedFileURL.path)) {
-            try HookStateStore.withExclusiveLock(stateDir: symStateDir) {}
+        #expect(throws: SecurityError.symlinkRejected(symStateDir.path)) {
+            _ = try LedgerStore.persistent(stateDir: symStateDir)
         }
+    }
+
+    @Test("v5.3.0 blind-review F-03/F-12: pruneExpiredRunDirectories fails closed on DB error and transactional prune preserves uncleaned managed c_*")
+    func pruneExpiredRunDirectoriesFailsClosedAndTransactionalPrune() async throws {
+        let dir = try makeTempDir("gdd-prune-failclosed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("gdd.sqlite3")
+        let runsRoot = dir.appendingPathComponent("runs", isDirectory: true)
+        try FileManager.default.createDirectory(at: runsRoot, withIntermediateDirectories: true)
+
+        let rwLedger = try LedgerStore(databaseURL: dbURL)
+        let now = Date().timeIntervalSince1970
+        let tenDaysAgo = now - (10 * 86_400)
+        try rwLedger.upsertRun(RunRecord(
+            runId: "job-old-managed",
+            conversationId: "c_1122334455667788",
+            mode: .ask,
+            strategy: .ask,
+            model: "carbon",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgo,
+            updatedAt: tenDaysAgo
+        ))
+        try rwLedger.upsertRun(RunRecord(
+            runId: "job-old-cleaned",
+            conversationId: "c_9988776655443322",
+            mode: .ask,
+            strategy: .ask,
+            model: "carbon",
+            status: .done,
+            deliveryState: .delivered,
+            createdAt: tenDaysAgo,
+            updatedAt: tenDaysAgo,
+            sidebarCleanedAt: tenDaysAgo + 60
+        ))
+
+        let liveRunDir = runsRoot.appendingPathComponent("job-old-managed", isDirectory: true)
+        let cleanedRunDir = runsRoot.appendingPathComponent("job-old-cleaned", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveRunDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cleanedRunDir, withIntermediateDirectories: true)
+        let oldDate = Date(timeIntervalSince1970: tenDaysAgo)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: liveRunDir.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: cleanedRunDir.path)
+
+        // 1. Read-only handle causes pruneExpiredDatabaseRecords to fail -> MUST return nil and delete ZERO run dirs!
+        let roLedger = try LedgerStore(databaseURL: dbURL, readOnly: true)
+        #expect(roLedger.pruneExpiredDatabaseRecords(now: now) == nil)
+        #expect(roLedger.pruneExpiredRunDirectories(runsRoot: runsRoot, now: now) == 0)
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path) == true)
+        #expect(FileManager.default.fileExists(atPath: cleanedRunDir.path) == true)
+
+        // 2. Writable handle deletes ONLY the cleaned >7d row/dir while keeping uncleaned managed c_* (<30d).
+        let removed = rwLedger.pruneExpiredRunDirectories(runsRoot: runsRoot, now: now)
+        #expect(removed == 1)
+        #expect(FileManager.default.fileExists(atPath: liveRunDir.path) == true)
+        #expect(FileManager.default.fileExists(atPath: cleanedRunDir.path) == false)
+        #expect(rwLedger.getRun("job-old-managed") != nil)
+        #expect(rwLedger.getRun("job-old-cleaned") == nil)
+    }
+
+    @Test("v5.4 blind-review R-05: LedgerStore blocks symlinked -wal/-shm in RO & RW modes")
+    func v54BlindReviewWalSymlinkGuardInReadWriteAndReadOnlyModes() throws {
+        let dir = try makeTempDir("gdd-v54-br-r05")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let symDir = dir.appendingPathComponent("sym-wal-state", isDirectory: true)
+        try GDDPaths.ensurePrivateDirectory(symDir)
+        let dbURL = symDir.appendingPathComponent("gdd.sqlite3")
+        do {
+            let seed = try LedgerStore(databaseURL: dbURL)
+            try seed.upsertRun(RunRecord(runId: "job-seed", status: .done))
+        }
+        let decoy = dir.appendingPathComponent("decoy-wal")
+        try Data("decoy".utf8).write(to: decoy)
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        try? FileManager.default.removeItem(at: walURL)
+        try FileManager.default.createSymbolicLink(at: walURL, withDestinationURL: decoy)
+
+        #expect(throws: SecurityError.symlinkRejected(walURL.path)) {
+            _ = try LedgerStore(databaseURL: dbURL, readOnly: false)
+        }
+        #expect(throws: SecurityError.symlinkRejected(walURL.path)) {
+            _ = try LedgerStore(databaseURL: dbURL, readOnly: true)
+        }
+    }
+
+    @Test("v5.4 Stop hook aggregate digest prevents A/B infinite ping-pong when >=2 pending_delivery runs coexist")
+    func stopHookMultiCandidateAntiPingPongRegression() throws {
+        let dir = try makeTempDir("gdd-stop-antipingpong")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ledger = try LedgerStore.persistent(stateDir: dir)
+        let now = Date().timeIntervalSince1970
+        for (idx, rid) in ["job-pp-a", "job-pp-b"].enumerated() {
+            try ledger.upsertRun(
+                RunRecord(
+                    runId: rid, conversationId: "c_pp_\(idx)", sessionId: "conv-pp-1", mode: .ask,
+                    strategy: .askImage, status: .done, deliveryState: .pendingDelivery,
+                    createdAt: now - Double(10 - idx), updatedAt: now - Double(10 - idx)))
+        }
+        let agPayload = Data(#"{"hookEventName":"Stop","conversationId":"conv-pp-1"}"#.utf8)
+        let ag1 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: agPayload, stateDir: dir))
+        let ag2 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: agPayload, stateDir: dir))
+        let ag3 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "Stop", stdinData: agPayload, stateDir: dir))
+        #expect(ag1["decision"]?.stringValue == "continue")
+        #expect(ag2["decision"]?.stringValue == "stop")
+        #expect(ag3["decision"]?.stringValue == "stop")
+
+        // Codex stop hook must also aggregate multi-candidate digests without alternating A <-> B:
+        for (idx, rid) in ["job-cx-a", "job-cx-b"].enumerated() {
+            try ledger.upsertRun(
+                RunRecord(
+                    runId: rid, conversationId: "c_cx_\(idx)", sessionId: "codex-pp-1", mode: .ask,
+                    strategy: .askImage, status: .done, deliveryState: .pendingDelivery,
+                    createdAt: now - Double(10 - idx), updatedAt: now - Double(10 - idx)))
+        }
+        let cxPayload = Data(#"{"hook_event_name":"Stop","session_id":"codex-pp-1","stop_hook_active":false}"#.utf8)
+        let cx1 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxPayload, stateDir: dir))
+        let cx2 = try JSONDecoder().decode(
+            JSONValue.self, from: HookEngine.handleEvent(eventName: "codex-stop", stdinData: cxPayload, stateDir: dir))
+        #expect(cx1["decision"]?.stringValue == "block")
+        #expect(cx2["decision"] == nil)
     }
 }
